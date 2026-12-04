@@ -61,6 +61,21 @@ func TestOCITarget(t *testing.T) {
 	}
 }
 
+func TestCloudProviderOptions(t *testing.T) {
+	for _, tc := range []struct{ provider, option string }{
+		{"alibaba", "--ignore-main-table"}, {"digitalocean", "--table=vtb-example"},
+	} {
+		c := newCommand()
+		c.SetArgs([]string{"preempt", "-o", tc.provider, "-i", "2001:db8::50",
+			tc.option, "--dry-run"})
+		err := c.ExecuteContext(t.Context())
+		flag, _, _ := strings.Cut(tc.option, "=")
+		if err == nil || !strings.Contains(err.Error(), flag) {
+			t.Errorf("%s: expected an error about %s, got %v", tc.provider, flag, err)
+		}
+	}
+}
+
 func TestCommandRejectsInvalidInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"--ip", "fe80::1", "preempt"},

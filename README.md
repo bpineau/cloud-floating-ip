@@ -1,10 +1,10 @@
 # cloud-floating-ip
 
-Give clients a stable IPv4 or IPv6 address to reach a service as it moves between VMs on
-AWS, Azure, Google Cloud, or Oracle Cloud Infrastructure (OCI). Run `preempt` on the instance
-that should receive traffic. On AWS, Azure, and Google Cloud, the CLI points a host route at
-that instance. On OCI, it moves a reserved address to the instance's network interface.
-For a dual-stack service, run the command once per address. The two addresses move independently.
+Give clients a stable IPv4 or IPv6 address as a service moves between VMs. Run `preempt`
+on the instance that should receive traffic. On Alibaba Cloud, AWS, Azure, and Google Cloud,
+the CLI points a host route at that instance. On DigitalOcean, it moves a public Reserved IP
+between Droplets. On Oracle Cloud Infrastructure (OCI), it moves a reserved private address
+between network interfaces. Each command manages one address.
 
 ## Install
 
@@ -13,15 +13,18 @@ filenames use `linux` or `darwin` (macOS), and `amd64` or `arm64`. Each release 
 available for that version. Verify the download against the accompanying SHA-256 checksum file,
 then install it under the name `cloud-floating-ip` in a directory on your `PATH`.
 
-Azure, OCI, and IPv6 support were added after v0.1.0. To build this checkout, use the Go version in
-`go.mod` and run `make install`.
+Alibaba Cloud, Azure, DigitalOcean, OCI, and IPv6 support were added after v0.1.0.
+To build this checkout, use the Go version in `go.mod` and run `make install`.
 For a binary in the current directory, run `make build` and invoke `./cloud-floating-ip`.
 
 ## Prepare the network and instances
 
-Choose an unused service address, such as a private IPv4 or unique local IPv6 address, and
-reserve it for this purpose.
+Choose a dedicated service address that the provider can deliver to every candidate VM.
 
+- **On Alibaba Cloud,** choose an address outside your vSwitch CIDR blocks. Disable
+  source/destination checks on each candidate network interface. For IPv6, enable IPv6 on the
+  VPC and vSwitch, and assign exactly one IPv6 address to the next-hop interface.
+  [ENI source/destination checks][ali-forward] and [IPv6 routes][ali-ipv6]
 - **On AWS,** choose an address outside all CIDR blocks assigned to the VPC. Disable
   source/destination checks on each network interface that might receive traffic for the address.
   Identify the route tables used by your clients' subnets. AWS reserves `fd00:ec2::/32` for its
@@ -30,6 +33,9 @@ reserve it for this purpose.
   candidate VM's network interface and associate a route table with each client subnet. For an
   IPv6 service, use dual-stack VMs and subnets. [Azure routing][azure-routing] and
   [IPv6 networking][azure-ipv6]
+- **On DigitalOcean,** reserve a public address in the same datacenter as the candidate Droplets.
+  A Droplet can take one Reserved IP or BYOIP address at a time, across both IP families.
+  [Availability][do-availability] and [Reserved IP limits][do-limits]
 - **On Google Cloud,** choose an address outside the subnet ranges visible to the VPC and enable
   IP forwarding (`canIpForward`) on each candidate VM. [Google Cloud route interactions][gcp-order]
 - **On OCI,** reserve a single private IPv4 or IPv6 address **inside the subnet** shared by the
@@ -37,7 +43,8 @@ reserve it for this purpose.
   the active guest's VNIC and remove it from the previous guest. [OCI reservations][oci-reserve]
   and [guest network configuration][oci-guest]
 
-On AWS, Azure, and Google Cloud, each candidate interface needs an address of the same family.
+On Alibaba Cloud, AWS, Azure, and Google Cloud, each candidate interface needs an address
+of the same family as the service address.
 Configure the floating address on every candidate so the operating system accepts packets for it.
 On Linux, use the command for your address family to add it to the loopback interface and make
 the address persistent in the host's network configuration.
@@ -47,8 +54,8 @@ sudo ip address replace 10.200.0.50/32 dev lo
 sudo ip -6 address replace fd42:1234:5678::50/128 dev lo
 ```
 
-On all providers, allow service traffic through the firewalls and ensure the service listens on
-the floating address or on all addresses.
+Allow service traffic through the host and cloud firewalls. Verify that the service listens on
+the address where the guest receives packets, or on all addresses.
 
 ## Move the address
 
@@ -66,18 +73,19 @@ The dry run requires read access to the cloud APIs and prints the changes it wou
 is empty on takeover, the target already owns the address. Once `status` prints `primary`, connect
 to the service at the floating address **from a client** to verify that traffic reaches the new VM.
 
-- `status` is the default command. It prints `primary` if the target owns the OCI reservation
+- `status` is the default command. It prints `primary` if the target owns the reserved address
   or every selected route points to it. Otherwise it prints `standby`. Both results return exit
   code 0. An error returns a nonzero exit code.
 - `preempt` checks that the target is running and, for routed addresses, allows IP forwarding.
   Keep one writer per floating IP. If a handover stops partway through, rerun `preempt` for the
-  intended target. It reads the routes again and applies the remaining changes.
-- `destroy` removes the service route or detaches the reserved OCI address, **even if another
+  intended target. It reads the current state and applies the remaining changes.
+- `destroy` removes the service route or detaches the reserved address, **even if another
   instance is primary**. Preview the change with `destroy --dry-run`.
 
 ### Target a remote instance or a specific interface
 
-Specify the provider and instance location when running remotely. If several interfaces support
+Specify the provider and target instance when running remotely. DigitalOcean takes a numeric
+Droplet ID and discovers its location. For other providers, if several interfaces support
 the floating address's IP version, select one with `--interface`, `--subnet`, or `--target-ip`.
 Use the interface's private IPv4 address or one of its assigned IPv6 addresses for
 `--target-ip`. Either can identify a dual-stack interface. Use `--ip` for the floating address.
@@ -97,6 +105,34 @@ address. On Compute Engine, the guest's default route normally uses `nic0`.
 [Routing for additional interfaces][gcp-guest]
 
 ## Provider behavior and permissions
+
+### Alibaba Cloud
+
+On ECS, the CLI gets the instance ID and region from IMDSv2. For a remote target, pass both
+`--instance` and `--region`. Authenticate with an ECS instance RAM role or the Go SDK's
+credential chain. For example, set `ALIBABA_CLOUD_PROFILE` to a configured CLI profile.
+[SDK credentials][ali-auth]
+
+```sh
+cloud-floating-ip -o alibaba -r eu-central-1 -t "$ECS_INSTANCE_ID" -i fd42:1234:5678::50 \
+  --interface "$ENI_ID" --table "$ROUTE_TABLE_ID" preempt --dry-run
+```
+
+By default, the CLI updates the route tables associated with vSwitches in the target VPC.
+Repeat `--table` to select just the tables used by your clients. The next hop is the ECS
+instance for its primary interface, or the ENI itself for a secondary interface. The CLI
+creates a host route and identifies it by its destination and its `cloud-floating-ip-` name.
+An existing route for the same destination with a different owner stops the plan before any
+writes. [VPC route tables][ali-tables]
+
+During takeover, the CLI updates the next hop in place and waits for each table to report
+the new target. Some regions restrict next-hop changes, particularly for IPv6. If the API
+rejects an update, the CLI reports the error and preserves the existing route in that table.
+[ModifyRouteEntry][ali-modify]
+
+Grant `ecs:DescribeInstances`, `ecs:DescribeNetworkInterfaces`, `vpc:DescribeRouteTableList`,
+and `vpc:DescribeRouteEntryList` for discovery. Takeover also needs `vpc:CreateRouteEntry`
+and `vpc:ModifyRouteEntry`. Removal needs `vpc:DeleteRouteEntry`.
 
 ### AWS
 
@@ -156,6 +192,28 @@ virtual network's subnets, and the routes in the selected tables. Takeover requi
 For both operations, the identity also needs permission to read the asynchronous operation status
 and result. Grant those permissions at a scope that covers the operation URL Azure returns.
 [Networking permissions][azure-rbac] and [tracking asynchronous operations][azure-async]
+
+### DigitalOcean
+
+Set `DIGITALOCEAN_TOKEN` to an API token for the team that owns the Reserved IP and Droplets.
+On a Droplet, the CLI discovers its ID from metadata. From another machine, pass the target's
+numeric ID. Use the actual reserved address in place of the example below.
+
+```sh
+cloud-floating-ip -o digitalocean -t 12345678 -i 203.0.113.50 preempt --dry-run
+```
+
+`preempt` reassigns the existing reservation directly to the target Droplet. `destroy` detaches
+it and leaves the address reserved in your account. The CLI waits for the action to complete and
+checks the resulting assignment. A detached address reports `standby`. Allow `reserved_ip:read`
+for status and dry runs, and add `reserved_ip:update` for changes. Include the prerequisite
+read scopes listed by DigitalOcean. [Reassign a Reserved IP][do-modify] and [token scopes][do-iam]
+
+For IPv4, configure the service to accept traffic on the Droplet's anchor IP or on all addresses.
+Custom images receive this traffic on the public IPv4 address. For IPv6, configure the reserved
+address on the public interface after assignment, including after failover. Include that guest
+network change in your failover scripts.
+[Guest network configuration][do-guest] and [anchor IP requirements][do-limits]
 
 ### Google Cloud
 
@@ -245,6 +303,20 @@ pass, GitHub Actions publishes the four Linux and macOS binaries and their SHA-2
 A tag such as `v1.2.3-rc.1` publishes a prerelease.
 
 [releases]: https://github.com/bpineau/cloud-floating-ip/releases
+[ali-auth]:
+  https://www.alibabacloud.com/help/en/sdk/developer-reference/v2-manage-go-access-credentials
+[ali-forward]: https://www.alibabacloud.com/help/en/ecs/user-guide/source-and-destination-check
+[ali-ipv6]:
+  https://www.alibabacloud.com/help/en/ipv6-gateway/user-guide/create-and-manage-ipv6-routes
+[ali-tables]: https://www.alibabacloud.com/help/en/vpc/vpc-route-table/
+[ali-modify]:
+  https://www.alibabacloud.com/help/en/vpc/developer-reference/api-vpc-2016-04-28-modifyrouteentry
+[do-availability]:
+  https://docs.digitalocean.com/products/networking/reserved-ips/details/availability/
+[do-limits]: https://docs.digitalocean.com/products/networking/reserved-ips/details/limits/
+[do-modify]: https://docs.digitalocean.com/products/networking/reserved-ips/how-to/modify/
+[do-guest]: https://docs.digitalocean.com/products/networking/reserved-ips/how-to/manually-enable/
+[do-iam]: https://docs.digitalocean.com/reference/api/scopes/reserved_ip/update/
 [aws-auth]: https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html
 [aws-create]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateRoute.html
 [aws-replace]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRoute.html
