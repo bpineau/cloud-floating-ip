@@ -42,10 +42,10 @@ func readConfig(flags *pflag.FlagSet) (settings, error) {
 
 	var cfg settings
 	if err := v.UnmarshalExact(&cfg); err != nil {
-		return settings{}, fmt.Errorf("decode configuration: %w", err)
+		return settings{}, fmt.Errorf("invalid configuration: %w", err)
 	}
 	if cfg.Timeout <= 0 {
-		return settings{}, errors.New("--timeout must be positive")
+		return settings{}, errors.New("--timeout must be greater than zero")
 	}
 	return cfg, cfg.Validate()
 }

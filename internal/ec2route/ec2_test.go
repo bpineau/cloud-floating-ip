@@ -120,7 +120,7 @@ func TestExplicitTableScope(t *testing.T) {
 	}
 	cfg.Tables = []string{"rtb-b", "rtb-missing"}
 	if _, err := plan(t.Context(), client, cfg, route.Preempt); err == nil {
-		t.Fatal("accepted a partial match of explicitly requested tables")
+		t.Fatal("accepted a list that included a missing route table")
 	}
 }
 
@@ -132,6 +132,6 @@ func TestStoppedInstanceCannotPreempt(t *testing.T) {
 	cfg := route.Options{IP: "10.200.0.50", Instance: "i-target"}
 	_, err := plan(t.Context(), client, cfg, route.Preempt)
 	if err == nil || !strings.Contains(err.Error(), "stopped") {
-		t.Fatalf("preempt of stopped instance: %v", err)
+		t.Fatalf("expected preempt to reject a stopped instance, got %v", err)
 	}
 }

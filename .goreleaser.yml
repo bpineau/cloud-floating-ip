@@ -12,4 +12,4 @@ archives:
   - formats: [binary]
 
 release:
-  draft: true
+  prerelease: auto

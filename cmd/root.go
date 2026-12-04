@@ -18,6 +18,7 @@ import (
 
 var version = "dev"
 
+// Execute runs the CLI with the arguments from the command line.
 func Execute(ctx context.Context) error {
 	return newCommand().ExecuteContext(ctx)
 }
@@ -37,30 +38,30 @@ func newCommand() *cobra.Command {
 		op   route.Operation
 		help string
 	}{
-		{route.Status, "Print primary or standby (default)"},
+		{route.Status, "Show whether the target is primary or on standby (default)"},
 		{route.Preempt, "Route the floating IP to the selected interface"},
-		{route.Destroy, "Remove the floating IP route from the selected network or tables"},
+		{route.Destroy, "Delete the route even if another instance is primary"},
 	} {
 		root.AddCommand(&cobra.Command{
 			Use: string(c.op), Short: c.help, Args: cobra.NoArgs, RunE: run,
 		})
 	}
 	f := root.PersistentFlags()
-	f.StringP("config", "c", "", "config file (default /etc/cloud-floating-ip.yaml)")
+	f.StringP("config", "c", "", "configuration file (defaults to /etc/cloud-floating-ip.yaml)")
 	f.StringP("ip", "i", "", "floating IPv4 address")
 	f.StringP("hoster", "o", "", "cloud provider (aws or gce)")
 	f.StringP("instance", "t", "", "EC2 instance ID or GCE instance name")
-	f.StringP("interface", "f", "", "ENI ID or GCE interface name")
-	f.StringP("subnet", "s", "", "subnet ID (AWS) or name (GCE)")
-	f.StringP("target-ip", "g", "", "primary private IPv4 address of the interface")
+	f.StringP("interface", "f", "", "AWS network interface ID or GCE interface name")
+	f.StringP("subnet", "s", "", "AWS subnet ID or GCE subnet name")
+	f.StringP("target-ip", "g", "", "primary private IPv4 address of the target interface")
 	f.StringP("region", "r", "", "AWS region")
-	f.StringSliceP("table", "b", nil, "AWS route table ID (repeatable)")
+	f.StringSliceP("table", "b", nil, "AWS route table ID (repeat to select multiple tables)")
 	f.BoolP("ignore-main-table", "m", false, "skip the main AWS route table")
-	f.StringP("project", "p", "", "GCE instance project")
-	f.StringP("zone", "z", "", "GCE instance zone")
-	f.BoolP("dry-run", "d", false, "show changes without applying them")
-	f.BoolP("quiet", "q", false, "suppress change descriptions")
-	f.Duration("timeout", 5*time.Minute, "deadline for discovery and route operations")
+	f.StringP("project", "p", "", "ID of the project that owns the GCE instance")
+	f.StringP("zone", "z", "", "zone of the GCE instance")
+	f.BoolP("dry-run", "d", false, "preview the route changes")
+	f.BoolP("quiet", "q", false, "hide the list of planned changes")
+	f.Duration("timeout", 5*time.Minute, "time limit for the entire command")
 	return root
 }
 
@@ -95,9 +96,9 @@ func run(cmd *cobra.Command, _ []string) error {
 }
 
 func discover(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
-	if o.Hoster == "gce" || o.Hoster == "" && metadata.OnGCEWithContext(ctx) {
+	if o.Provider == "gce" || o.Provider == "" && metadata.OnGCEWithContext(ctx) {
 		if len(o.Tables) > 0 || o.IgnoreMain {
-			return route.Plan{}, errors.New("route table filters require AWS")
+			return route.Plan{}, errors.New("route table flags apply only to AWS")
 		}
 		return gceroute.Plan(ctx, o, op)
 	}

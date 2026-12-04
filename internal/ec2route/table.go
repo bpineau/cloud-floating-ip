@@ -28,7 +28,8 @@ func (r tableRoute) reconcile(p *route.Plan, routes []types.Route, op route.Oper
 			continue
 		}
 		if entry.Origin != types.RouteOriginCreateRoute || entry.NetworkInterfaceId == nil {
-			return fmt.Errorf("%s in %s conflicts with a non-ENI route", r.cidr, r.id)
+			return fmt.Errorf("expected the route for %s in %s to target an ENI",
+				r.cidr, r.id)
 		}
 		existing = entry
 		break

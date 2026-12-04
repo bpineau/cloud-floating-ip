@@ -16,7 +16,7 @@ import (
 	"github.com/bpineau/cloud-floating-ip/internal/route"
 )
 
-// Discover the current instance using IMDSv2.
+// identity reads the local instance identity document using IMDSv2.
 func identity(ctx context.Context) (imds.InstanceIdentityDocument, error) {
 	client := imds.New(imds.Options{EnableFallback: aws.FalseTernary})
 	id, err := client.GetInstanceIdentityDocument(ctx, nil)
@@ -24,7 +24,8 @@ func identity(ctx context.Context) (imds.InstanceIdentityDocument, error) {
 		return imds.InstanceIdentityDocument{}, err
 	}
 	if id.InstanceID == "" || id.Region == "" {
-		return imds.InstanceIdentityDocument{}, errors.New("incomplete EC2 identity")
+		return imds.InstanceIdentityDocument{},
+			errors.New("EC2 metadata is missing the instance ID or region")
 	}
 	return id.InstanceIdentityDocument, nil
 }
@@ -34,11 +35,11 @@ func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan,
 	if err != nil {
 		return route.Plan{}, err
 	}
-	if cfg.Region == "" || o.Instance == "" || o.Hoster == "" {
+	if cfg.Region == "" || o.Instance == "" || o.Provider == "" {
 		id, err := identity(ctx)
 		if err != nil {
 			return route.Plan{}, fmt.Errorf("EC2 discovery failed: %w "+
-				"(off-cloud, set --hoster, --region and --instance)", err)
+				"(outside EC2, set --hoster aws, --region, and --instance)", err)
 		}
 		if cfg.Region == "" {
 			cfg.Region = id.Region
@@ -58,7 +59,7 @@ func plan(
 		return route.Plan{}, err
 	}
 	if op == route.Preempt && !nic.CanForward {
-		return route.Plan{}, fmt.Errorf("disable source/dest check on %s", nic.Name)
+		return route.Plan{}, fmt.Errorf("disable source/destination checks on %s", nic.Name)
 	}
 	input := &ec2.DescribeRouteTablesInput{
 		MaxResults: aws.Int32(100),
@@ -72,7 +73,8 @@ func plan(
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
-			return route.Plan{}, fmt.Errorf("list tables in %s: %w", nic.Network, err)
+			return route.Plan{}, fmt.Errorf("list route tables in %s: %w",
+				nic.Network, err)
 		}
 		for _, table := range page.RouteTables {
 			id := aws.ToString(table.RouteTableId)
@@ -88,12 +90,13 @@ func plan(
 	}
 	for _, id := range o.Tables {
 		if !selected[id] {
-			return route.Plan{}, fmt.Errorf("table %q not selected in %s",
-				id, nic.Network)
+			return route.Plan{}, fmt.Errorf("route table %q is outside the scope "+
+				"selected for VPC %s", id, nic.Network)
 		}
 	}
 	if len(selected) == 0 {
-		return route.Plan{}, fmt.Errorf("no matching subnet tables in %s", nic.Network)
+		return route.Plan{}, fmt.Errorf("no matching subnet route tables in %s",
+			nic.Network)
 	}
 	return p, nil
 }
@@ -117,11 +120,11 @@ func target(
 		return route.NIC{}, fmt.Errorf("describe instance %s: %w", o.Instance, err)
 	}
 	if len(inst.Reservations) != 1 || len(inst.Reservations[0].Instances) != 1 {
-		return route.NIC{}, fmt.Errorf("expected one instance for %q", o.Instance)
+		return route.NIC{}, fmt.Errorf("expected one EC2 instance with ID %q", o.Instance)
 	}
 	instance := inst.Reservations[0].Instances[0]
 	if aws.ToString(instance.InstanceId) != o.Instance {
-		return route.NIC{}, fmt.Errorf("instance %q missing from EC2 response", o.Instance)
+		return route.NIC{}, fmt.Errorf("EC2 response is missing instance %q", o.Instance)
 	}
 	if op == route.Preempt {
 		var state types.InstanceStateName

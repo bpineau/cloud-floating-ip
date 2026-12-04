@@ -11,13 +11,13 @@ import (
 	"testing"
 )
 
-// Exercise the default command, metadata discovery and AWS SDK credential chain together.
+// Run the CLI against both metadata and EC2 endpoints to exercise the AWS credential chain.
 func TestStatusAndDryRunOnEC2(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/latest/api/token":
 			if r.Method != http.MethodPut {
-				t.Errorf("unexpected token method %s", r.Method)
+				t.Errorf("unexpected HTTP method for token request: %s", r.Method)
 			}
 			w.Header().Set("X-aws-ec2-metadata-token-ttl-seconds", "300")
 			_, _ = fmt.Fprint(w, "test-token")

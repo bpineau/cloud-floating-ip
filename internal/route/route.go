@@ -9,10 +9,10 @@ import (
 	"net/netip"
 )
 
-// Options contains the target and route-table scope common to all commands.
+// Options identifies the target instance, interface, and route tables for a command.
 type Options struct {
 	IP         string
-	Hoster     string
+	Provider   string `mapstructure:"hoster"`
 	Instance   string
 	Interface  string
 	Subnet     string
@@ -34,12 +34,12 @@ func (o Options) Validate() error {
 			return errors.New("--target-ip requires an IPv4 address")
 		}
 	}
-	if o.Hoster != "" && o.Hoster != "aws" && o.Hoster != "gce" {
-		return fmt.Errorf("unknown --hoster %q (choose aws or gce)", o.Hoster)
+	if o.Provider != "" && o.Provider != "aws" && o.Provider != "gce" {
+		return fmt.Errorf("unknown provider %q (choose aws or gce)", o.Provider)
 	}
 	if o.Interface != "" && o.Subnet != "" || o.TargetIP != "" &&
 		(o.Interface != "" || o.Subnet != "") {
-		return errors.New("choose only one of --interface, --subnet and --target-ip")
+		return errors.New("specify only one of --interface, --subnet, or --target-ip")
 	}
 	return nil
 }
@@ -63,8 +63,8 @@ func (o Options) Select(nics []NIC) (NIC, error) {
 		}
 	}
 	if len(matches) != 1 {
-		return NIC{}, fmt.Errorf("matched %d IPv4 interfaces on %q; "+
-			"use --interface, --subnet or --target-ip", len(matches), o.Instance)
+		return NIC{}, fmt.Errorf("expected one IPv4 interface on %q, found %d. "+
+			"Check --interface, --subnet, or --target-ip", o.Instance, len(matches))
 	}
 	return matches[0], nil
 }
@@ -77,7 +77,7 @@ const (
 	Destroy Operation = "destroy"
 )
 
-// Plan is a snapshot. Mutations run in order, only after discovery succeeds.
+// Plan records the current route status and the changes to apply in order.
 type Plan struct {
 	Primary bool
 	changes []change
@@ -93,7 +93,7 @@ func (p *Plan) Add(description string, apply func(context.Context) error) {
 }
 
 func (p Plan) Apply(ctx context.Context, out io.Writer, dryRun bool) error {
-	// Finish writing the plan before a broken output pipe could interrupt a handover.
+	// Print the entire plan first so a broken pipe cannot interrupt a handover.
 	for _, step := range p.changes {
 		if _, err := fmt.Fprintln(out, step.description); err != nil {
 			return err

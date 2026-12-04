@@ -19,7 +19,7 @@ type staticRoute struct {
 }
 
 func (r staticRoute) checkExisting(old *compute.Route) error {
-	// Early versions sent a bare IPv4 address as the destination.
+	// Older routes may store the destination address without a /32 suffix.
 	cidr := old.DestRange
 	if !strings.Contains(cidr, "/") {
 		cidr += "/32"
@@ -28,10 +28,11 @@ func (r staticRoute) checkExisting(old *compute.Route) error {
 	case resourcePath(old.Network) != resourcePath(r.body.Network):
 		return fmt.Errorf("route %s belongs to network %s", r.body.Name, old.Network)
 	case cidr != r.body.DestRange:
-		return fmt.Errorf("route %s has destination %s", r.body.Name, old.DestRange)
+		return fmt.Errorf("route %s has destination %s, expected %s",
+			r.body.Name, old.DestRange, r.body.DestRange)
 	case old.RouteType != "" && old.RouteType != "STATIC", len(old.Tags) != 0,
 		old.NextHopIp == "" && old.NextHopInstance == "":
-		return fmt.Errorf("route %s is not an untagged static VM route", r.body.Name)
+		return fmt.Errorf("expected %s to be an untagged static route to a VM", r.body.Name)
 	}
 	return nil
 }
@@ -58,7 +59,8 @@ func (r staticRoute) wait(ctx context.Context, op *compute.Operation) error {
 	var backoff gax.Backoff
 	for op.Status != "DONE" {
 		if op.Name == "" {
-			return fmt.Errorf("unnamed operation with status %q", op.Status)
+			return fmt.Errorf("unnamed Compute Engine operation (status %q)",
+				op.Status)
 		}
 		wait := r.svc.GlobalOperations.Wait(r.project, op.Name)
 		next, err := submit(ctx, wait.Context(ctx).Do)
@@ -66,7 +68,7 @@ func (r staticRoute) wait(ctx context.Context, op *compute.Operation) error {
 			return fmt.Errorf("wait for operation %s: %w", op.Name, err)
 		}
 		op = next
-		// A best-effort wait may return immediately, even while still pending.
+		// Compute Engine can return from Wait before the operation finishes.
 		if op.Status != "DONE" {
 			if err := gax.Sleep(ctx, backoff.Pause()); err != nil {
 				return err
@@ -86,7 +88,7 @@ func (r staticRoute) wait(ctx context.Context, op *compute.Operation) error {
 	return nil
 }
 
-// Mutations carry a stable request ID so a retry can recover the original operation.
+// Each create or delete request keeps its ID across retries to avoid applying it twice.
 func submit(
 	ctx context.Context, call func(...googleapi.CallOption) (*compute.Operation, error),
 ) (*compute.Operation, error) {

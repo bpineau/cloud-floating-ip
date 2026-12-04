@@ -26,9 +26,9 @@ func TestPreemptOnSecondaryNIC(t *testing.T) {
 		{"missing", "", "", " read insert", ""},
 		{"already routed", "10.1.0.2", "", " read", ""},
 		{"move", "10.1.0.3", `{"status":"DONE"}`, " read delete wait insert", ""},
-		{"transient wait", "10.1.0.3", `{"status":"DONE"}`,
+		{"transient wait error", "10.1.0.3", `{"status":"DONE"}`,
 			" read delete wait wait insert", ""},
-		{"transient insert", "", "", " read insert insert", ""},
+		{"transient insert error", "", "", " read insert insert", ""},
 		{"failed deletion", "10.1.0.3",
 			`{"status":"DONE","error":{"errors":[{"code":"DENIED"}]}}`,
 			" read delete wait", "DENIED"},
@@ -95,7 +95,7 @@ func (tc scenario) handler(t *testing.T, calls *strings.Builder) http.HandlerFun
 			_, _ = fmt.Fprint(w, `{"status":"PENDING","name":"op"}`)
 		case "POST /projects/host/global/operations/op/wait":
 			calls.WriteString(" wait")
-			if tc.name == "transient wait" && !retried {
+			if tc.name == "transient wait error" && !retried {
 				retried = true
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
 				return
@@ -103,7 +103,7 @@ func (tc scenario) handler(t *testing.T, calls *strings.Builder) http.HandlerFun
 			_, _ = fmt.Fprint(w, tc.wait)
 		case "POST " + routes:
 			calls.WriteString(" insert")
-			if tc.name == "transient insert" {
+			if tc.name == "transient insert error" {
 				id := r.URL.Query().Get("requestId")
 				if !retried {
 					firstID, retried = id, true
@@ -111,7 +111,7 @@ func (tc scenario) handler(t *testing.T, calls *strings.Builder) http.HandlerFun
 					return
 				}
 				if id == "" || id != firstID {
-					t.Error("missing or changed requestId on retry")
+					t.Error("retry must reuse the original request ID")
 				}
 			}
 			var body compute.Route

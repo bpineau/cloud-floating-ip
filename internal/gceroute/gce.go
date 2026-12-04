@@ -18,7 +18,7 @@ import (
 )
 
 func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
-	// Explicit targets work off-cloud without querying the metadata service.
+	// Use instance metadata only for values the caller omitted.
 	for _, field := range []struct {
 		value *string
 		flag  string
@@ -31,7 +31,8 @@ func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan,
 		if *field.value == "" {
 			v, err := field.read(ctx)
 			if err != nil {
-				return route.Plan{}, fmt.Errorf("set --%s: %w", field.flag, err)
+				return route.Plan{}, fmt.Errorf("set --%s (metadata lookup "+
+					"failed): %w", field.flag, err)
 			}
 			*field.value = v
 		}
@@ -64,7 +65,8 @@ func plan(
 	parts := strings.Split(resourcePath(nic.Network), "/")
 	if len(parts) != 5 || parts[0] != "projects" || parts[1] == "" ||
 		parts[2] != "global" || parts[3] != "networks" || parts[4] == "" {
-		return route.Plan{}, fmt.Errorf("invalid network %q on %s", nic.Network, nic.Name)
+		return route.Plan{}, fmt.Errorf("invalid network URL %q for %s",
+			nic.Network, nic.Name)
 	}
 	if op == route.Preempt {
 		if inst.Status != "RUNNING" {
@@ -72,11 +74,12 @@ func plan(
 				o.Instance, inst.Status)
 		}
 		if !nic.CanForward {
-			return route.Plan{}, fmt.Errorf("enable canIpForward on %s", o.Instance)
+			return route.Plan{}, fmt.Errorf("enable IP forwarding (canIpForward) on %s",
+				o.Instance)
 		}
 	}
 
-	// Routes belong to the network's project, including in a Shared VPC.
+	// In a Shared VPC, the network and the instance can belong to different projects.
 	r := staticRoute{svc: svc, project: parts[1], body: &compute.Route{
 		Name:    "cloud-floating-ip-rule-for-" + strings.ReplaceAll(o.IP, ".", "-"),
 		Network: nic.Network, DestRange: o.IP + "/32", NextHopIp: nic.IP, Priority: 1000,
@@ -97,7 +100,7 @@ func plan(
 		}
 		p.Primary = nic.IP != "" && old.NextHopIp == nic.IP
 		if old.NextHopInstance != "" {
-			// A legacy instance-name next hop delivers to nic0.
+			// Routes that identify a VM by name deliver packets to nic0.
 			p.Primary = nic.Name == "nic0" && inst.SelfLink != "" &&
 				resourcePath(old.NextHopInstance) == resourcePath(inst.SelfLink)
 		}

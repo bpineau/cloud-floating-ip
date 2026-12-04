@@ -12,7 +12,7 @@ func TestSelectInterface(t *testing.T) {
 	nics := []NIC{{Name: "nic0", IP: "10.0.0.1"}, {Name: "nic1", IP: "10.0.1.1"}}
 	for _, cfg := range []Options{{}, {Interface: "nic2"}, {Subnet: "absent"}} {
 		if _, err := cfg.Select(nics); err == nil {
-			t.Errorf("accepted ambiguous or missing interface for %+v", cfg)
+			t.Errorf("expected interface selection to fail for %+v", cfg)
 		}
 	}
 	got, err := (Options{TargetIP: "10.0.1.1"}).Select(nics)
@@ -34,7 +34,7 @@ func TestPlanDryRunAndFailure(t *testing.T) {
 	var out bytes.Buffer
 	if err := p.Apply(t.Context(), &out, true); err != nil || calls != 0 ||
 		!strings.Contains(out.String(), "insert route") {
-		t.Fatalf("dry run wrote %d times, output %q, err %v", calls, &out, err)
+		t.Fatalf("dry run applied %d changes, output %q, error %v", calls, &out, err)
 	}
 	err := p.Apply(t.Context(), &out, false)
 	if !errors.Is(err, failure) || calls != 1 || !strings.Contains(err.Error(), "delete") {
@@ -57,7 +57,7 @@ func TestOutputFailurePrecedesMutations(t *testing.T) {
 	}
 }
 
-// A consumer that reads the first line and closes its pipe.
+// shortWriter simulates a reader that closes its pipe after the first line.
 type shortWriter struct{ written bool }
 
 func (w *shortWriter) Write(b []byte) (int, error) {
