@@ -1,9 +1,10 @@
 # cloud-floating-ip
 
 Give clients a stable IPv4 or IPv6 address to reach a service as it moves between VMs on
-AWS, Azure, or Google Cloud. Run `preempt` on the instance that should receive traffic. The CLI
-points a host route (`/32` for IPv4, `/128` for IPv6) at that instance's network interface.
-For a dual-stack service, run the command once per address. The two routes move independently.
+AWS, Azure, Google Cloud, or Oracle Cloud Infrastructure (OCI). Run `preempt` on the instance
+that should receive traffic. On AWS, Azure, and Google Cloud, the CLI points a host route at
+that instance. On OCI, it moves a reserved address to the instance's network interface.
+For a dual-stack service, run the command once per address. The two addresses move independently.
 
 ## Install
 
@@ -12,14 +13,14 @@ filenames use `linux` or `darwin` (macOS), and `amd64` or `arm64`. Each release 
 available for that version. Verify the download against the accompanying SHA-256 checksum file,
 then install it under the name `cloud-floating-ip` in a directory on your `PATH`.
 
-Azure and IPv6 support were added after v0.1.0. To build this checkout, use the Go version in
+Azure, OCI, and IPv6 support were added after v0.1.0. To build this checkout, use the Go version in
 `go.mod` and run `make install`.
 For a binary in the current directory, run `make build` and invoke `./cloud-floating-ip`.
 
 ## Prepare the network and instances
 
 Choose an unused service address, such as a private IPv4 or unique local IPv6 address, and
-reserve it for this purpose. Each candidate interface needs an address of the same family.
+reserve it for this purpose.
 
 - **On AWS,** choose an address outside all CIDR blocks assigned to the VPC. Disable
   source/destination checks on each network interface that might receive traffic for the address.
@@ -31,22 +32,29 @@ reserve it for this purpose. Each candidate interface needs an address of the sa
   [IPv6 networking][azure-ipv6]
 - **On Google Cloud,** choose an address outside the subnet ranges visible to the VPC and enable
   IP forwarding (`canIpForward`) on each candidate VM. [Google Cloud route interactions][gcp-order]
+- **On OCI,** reserve a single private IPv4 or IPv6 address **inside the subnet** shared by the
+  candidate VNICs. Use a dedicated secondary address. After takeover, configure the address on
+  the active guest's VNIC and remove it from the previous guest. [OCI reservations][oci-reserve]
+  and [guest network configuration][oci-guest]
 
-Configure the address on every candidate so the operating system accepts packets for it. On Linux,
-use the command for your address family to add it to the loopback interface. Make the address
-persistent in the host's network configuration, allow service traffic through the firewalls, and
-ensure the service listens on the floating address or on all addresses.
+On AWS, Azure, and Google Cloud, each candidate interface needs an address of the same family.
+Configure the floating address on every candidate so the operating system accepts packets for it.
+On Linux, use the command for your address family to add it to the loopback interface and make
+the address persistent in the host's network configuration.
 
 ```sh
 sudo ip address replace 10.200.0.50/32 dev lo
 sudo ip -6 address replace fd42:1234:5678::50/128 dev lo
 ```
 
+On all providers, allow service traffic through the firewalls and ensure the service listens on
+the floating address or on all addresses.
+
 ## Move the address
 
 Run these commands on the instance that should take over. The CLI uses instance metadata to
 identify the provider and instance. It selects the interface automatically if exactly one
-supports the floating address's IP version.
+is eligible for the floating address.
 
 ```sh
 cloud-floating-ip -i fd42:1234:5678::50 preempt --dry-run
@@ -55,17 +63,17 @@ cloud-floating-ip -i fd42:1234:5678::50 status
 ```
 
 The dry run requires read access to the cloud APIs and prints the changes it would make. If the plan
-is empty, the routes already point to the target. Once `status` prints `primary`, connect to the
-service at the floating address **from a client** to verify that traffic reaches the new instance.
+is empty on takeover, the target already owns the address. Once `status` prints `primary`, connect
+to the service at the floating address **from a client** to verify that traffic reaches the new VM.
 
-- `status` is the default command. It prints `primary` if every selected route points to the
-  target and `standby` otherwise. Both results return exit code 0. An error returns a nonzero
-  exit code.
-- `preempt` checks that the target is running and allows IP forwarding before changing any routes.
+- `status` is the default command. It prints `primary` if the target owns the OCI reservation
+  or every selected route points to it. Otherwise it prints `standby`. Both results return exit
+  code 0. An error returns a nonzero exit code.
+- `preempt` checks that the target is running and, for routed addresses, allows IP forwarding.
   Keep one writer per floating IP. If a handover stops partway through, rerun `preempt` for the
   intended target. It reads the routes again and applies the remaining changes.
-- `destroy` removes the service route from the selected network or tables, **even if another
-  instance is primary**. Preview the affected routes with `destroy --dry-run`.
+- `destroy` removes the service route or detaches the reserved OCI address, **even if another
+  instance is primary**. Preview the change with `destroy --dry-run`.
 
 ### Target a remote instance or a specific interface
 
@@ -73,7 +81,7 @@ Specify the provider and instance location when running remotely. If several int
 the floating address's IP version, select one with `--interface`, `--subnet`, or `--target-ip`.
 Use the interface's private IPv4 address or one of its assigned IPv6 addresses for
 `--target-ip`. Either can identify a dual-stack interface. Use `--ip` for the floating address.
-On AWS and Google Cloud, use the primary private address for an IPv4 selector.
+On AWS, Google Cloud, and OCI, use the primary private address for an IPv4 selector.
 
 ```sh
 cloud-floating-ip -o aws -r eu-west-1 -t i-0123456789abcdef0 -i 10.200.0.50 \
@@ -176,6 +184,37 @@ either operation requires `compute.globalOperations.get`.
 On an IPv6-only VM, set `GCE_METADATA_HOST=metadata.google.internal` so instance discovery and
 service account credentials use the metadata server's DNS name. [Metadata endpoints][gcp-metadata]
 
+### Oracle Cloud Infrastructure
+
+Reserve the service address in the subnet's **IP administration** tab. Both VNICs must belong
+to that subnet. A regional subnet lets the instances run in different availability domains.
+OCI delivers traffic to the VNIC that owns the address, so the client subnets need no route
+changes. [Reserved addresses][oci-reserve] and [moving an address between VNICs][oci-move]
+
+On an OCI instance, run `cloud-floating-ip -o oci -i 10.0.0.50 preempt --dry-run` to preview
+a takeover by the local VM. The CLI discovers the instance through IMDSv2 and authenticates
+with its instance principal. For a remote target, pass its OCID to `--instance` and configure
+the OCI Go SDK's default profile in `~/.oci/config`. The SDK uses the configured region unless
+you override it with `--region`. Use a VNIC OCID for `--interface` or a subnet OCID for
+`--subnet`. [Instance metadata][oci-imds] and [instance principals][oci-auth]
+
+```sh
+cloud-floating-ip -o oci -t "$INSTANCE_OCID" -r us-phoenix-1 \
+  -i fd42:1234:5678::50 --interface "$VNIC_OCID" preempt --dry-run
+```
+
+`preempt` assigns the reservation to the selected VNIC in one API call. `destroy` detaches it
+from its current owner and keeps it reserved for the next takeover. A detached reservation
+reports `standby`. A missing reservation is a configuration error. Both writes check the
+reservation's ETag. If another writer changed it, rerun `status` before retrying.
+Configure the guest separately when ownership changes. [Moving an IPv6 address][oci-ipv6]
+
+Grant the calling identity access to read the instance, its VNIC attachments, the VNICs, and
+the address in its subnet. Takeover calls `UpdatePrivateIp` or `UpdateIpv6` and needs permission
+to assign and unassign addresses on the affected VNICs. Detachment calls `PrivateIpVnicDetach`
+or `Ipv6VnicDetach`. Scope access to the compartments that contain these resources.
+[OCI IAM permissions by API operation][oci-iam]
+
 ## Configuration
 
 Command-line flags take precedence over `CFI_` environment variables, which in turn override the
@@ -232,3 +271,13 @@ A tag such as `v1.2.3-rc.1` publishes a prerelease.
 [gcp-insert]: https://cloud.google.com/compute/docs/reference/rest/v1/routes/insert
 [gcp-delete]: https://cloud.google.com/compute/docs/reference/rest/v1/routes/delete
 [gcp-wait]: https://cloud.google.com/compute/docs/reference/rest/v1/globalOperations/wait
+[oci-reserve]: https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/reserved-ipv4-ipv6.htm
+[oci-move]:
+  https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/private-ip-address-move-vnic.htm
+[oci-ipv6]: https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/ipv6.htm
+[oci-imds]: https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+[oci-auth]:
+  https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/callingservicesfrominstances.htm
+[oci-guest]:
+  https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/managingIPaddresses_topic-Linux_Details_about_Secondary_IP_Addresses.htm
+[oci-iam]: https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/corepolicyreference.htm

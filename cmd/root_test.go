@@ -43,6 +43,24 @@ func TestAzureTarget(t *testing.T) {
 	}
 }
 
+func TestOCITarget(t *testing.T) {
+	for _, tc := range []struct {
+		flag, value, want string
+	}{
+		{"--instance", "not-an-ocid", "--instance"},
+		{"--table", "rt-1", "--table"},
+		{"--ignore-main-table", "true", "--ignore-main-table"},
+	} {
+		c := newCommand()
+		c.SetArgs([]string{"preempt", "-o", "oci", "-i", "fd42::50", "--dry-run",
+			tc.flag + "=" + tc.value})
+		err := c.ExecuteContext(t.Context())
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want an error about %s", tc.flag, err, tc.want)
+		}
+	}
+}
+
 func TestCommandRejectsInvalidInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"--ip", "fe80::1", "preempt"},

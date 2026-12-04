@@ -14,6 +14,7 @@ import (
 	"github.com/bpineau/cloud-floating-ip/internal/azureroute"
 	"github.com/bpineau/cloud-floating-ip/internal/ec2route"
 	"github.com/bpineau/cloud-floating-ip/internal/gceroute"
+	"github.com/bpineau/cloud-floating-ip/internal/ociip"
 	"github.com/bpineau/cloud-floating-ip/internal/route"
 )
 
@@ -40,8 +41,8 @@ func newCommand() *cobra.Command {
 		help string
 	}{
 		{route.Status, "Show whether the target is primary or on standby (default)"},
-		{route.Preempt, "Route the floating IP to the selected interface"},
-		{route.Destroy, "Delete the route even if another instance is primary"},
+		{route.Preempt, "Move the floating IP to the selected interface"},
+		{route.Destroy, "Remove the route or OCI assignment regardless of its owner"},
 	} {
 		root.AddCommand(&cobra.Command{
 			Use: string(c.op), Short: c.help, Args: cobra.NoArgs, RunE: run,
@@ -50,17 +51,17 @@ func newCommand() *cobra.Command {
 	f := root.PersistentFlags()
 	f.StringP("config", "c", "", "configuration file (defaults to /etc/cloud-floating-ip.yaml)")
 	f.StringP("ip", "i", "", "floating IPv4 or IPv6 address")
-	f.StringP("hoster", "o", "", "cloud provider (aws, azure, or gce)")
-	f.StringP("instance", "t", "", "EC2 instance ID, Azure VM resource ID, or GCE VM name")
-	f.StringP("interface", "f", "", "AWS network interface ID or Azure/GCE interface name")
-	f.StringP("subnet", "s", "", "AWS subnet ID or Azure/GCE subnet name")
+	f.StringP("hoster", "o", "", "cloud provider (aws, azure, gce, or oci, autodetected)")
+	f.StringP("instance", "t", "", "AWS/Azure instance ID, GCE VM name, or OCI instance OCID")
+	f.StringP("interface", "f", "", "AWS/OCI interface ID or Azure/GCE interface name")
+	f.StringP("subnet", "s", "", "AWS/OCI subnet ID or Azure/GCE subnet name")
 	f.StringP("target-ip", "g", "", "private IPv4 or assigned IPv6 address of the interface")
-	f.StringP("region", "r", "", "AWS region")
+	f.StringP("region", "r", "", "AWS or OCI region")
 	f.StringSliceP("table", "b", nil, "AWS or Azure route table ID (repeatable)")
 	f.BoolP("ignore-main-table", "m", false, "skip the main AWS route table")
 	f.StringP("project", "p", "", "ID of the project that owns the GCE instance")
 	f.StringP("zone", "z", "", "zone of the GCE instance")
-	f.BoolP("dry-run", "d", false, "preview the route changes")
+	f.BoolP("dry-run", "d", false, "preview the changes")
 	f.BoolP("quiet", "q", false, "hide the list of planned changes")
 	f.Duration("timeout", 5*time.Minute, "time limit for the entire command")
 	return root
@@ -105,6 +106,8 @@ func discover(ctx context.Context, o route.Options, op route.Operation) (route.P
 		return ec2route.Plan(ctx, o, op)
 	case "azure":
 		return azureroute.Plan(ctx, o, op)
+	case "oci":
+		return ociip.Plan(ctx, o, op, "")
 	case "gce":
 		if len(o.Tables) > 0 || o.IgnoreMain {
 			return route.Plan{}, errors.New("GCE does not use route tables")
@@ -120,10 +123,16 @@ func discover(ctx context.Context, o route.Options, op route.Operation) (route.P
 		}
 		return azureroute.Plan(ctx, o, op)
 	}
+	probe, cancel = context.WithTimeout(ctx, 2*time.Second)
+	localID, ociErr := ociip.LocalInstance(probe)
+	cancel()
+	if ociErr == nil {
+		return ociip.Plan(ctx, o, op, localID)
+	}
 	p, err := ec2route.Plan(ctx, o, op)
 	if err != nil {
-		return p, fmt.Errorf("%w (Azure metadata probe: %v, "+
-			"set --hoster to select a provider)", err, azureErr)
+		return p, fmt.Errorf("%w (Azure metadata: %v, OCI metadata: %v, "+
+			"set --hoster to select a provider)", err, azureErr, ociErr)
 	}
 	return p, nil
 }
