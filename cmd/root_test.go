@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,6 +60,45 @@ func TestOCITarget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want an error about %s", tc.flag, err, tc.want)
 		}
+	}
+}
+
+func TestNebiusTarget(t *testing.T) {
+	c := newCommand()
+	c.SetArgs([]string{"preempt", "-o", "nebius", "-i", "2001:db8::50", "--dry-run"})
+	err := c.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "IPv4") {
+		t.Fatalf("expected a Nebius IPv4 error, got %v", err)
+	}
+}
+
+func TestNebiusAndGCEDiscovery(t *testing.T) {
+	const instance = "computeinstance-e00example123"
+	for _, tc := range []struct {
+		name        string
+		onGCE       bool
+		hasNebiusID bool
+		want        localVM
+	}{
+		{"Nebius", false, true, localVM{provider: "nebius", id: instance}},
+		{"compatible Nebius", true, true, localVM{provider: "nebius", id: instance}},
+		{"GCE", true, false, localVM{provider: "gce"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(_ context.Context, provider string) localVM {
+				vm := localVM{provider: provider}
+				if provider == "nebius" && tc.hasNebiusID {
+					vm.id = instance
+				} else {
+					vm.err = errors.New("no local identity")
+				}
+				return vm
+			}
+			got, err := detect(t.Context(), tc.onGCE, lookup)
+			if got != tc.want || err != nil {
+				t.Errorf("got %+v, %v, want %+v", got, err, tc.want)
+			}
+		})
 	}
 }
 

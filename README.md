@@ -2,9 +2,9 @@
 
 Give clients a stable IPv4 or IPv6 address as a service moves between VMs. Run `preempt`
 on the instance that should receive traffic. On Alibaba Cloud, AWS, Azure, and Google Cloud,
-the CLI points a host route at that instance. On DigitalOcean, it moves a public Reserved IP
-between Droplets. On Oracle Cloud Infrastructure (OCI), it moves a reserved private address
-between network interfaces. Each command manages one address.
+the CLI points a host route at that instance. On DigitalOcean and Nebius, it moves a reserved
+public address. On Oracle Cloud Infrastructure (OCI), it moves a reserved private address.
+Each command manages one address. Nebius supports public IPv4 only.
 
 ## Install
 
@@ -13,7 +13,7 @@ filenames use `linux` or `darwin` (macOS), and `amd64` or `arm64`. Each release 
 available for that version. Verify the download against the accompanying SHA-256 checksum file,
 then install it under the name `cloud-floating-ip` in a directory on your `PATH`.
 
-Alibaba Cloud, Azure, DigitalOcean, OCI, and IPv6 support were added after v0.1.0.
+Alibaba Cloud, Azure, DigitalOcean, Nebius, OCI, and IPv6 support were added after v0.1.0.
 To build this checkout, use the Go version in `go.mod` and run `make install`.
 For a binary in the current directory, run `make build` and invoke `./cloud-floating-ip`.
 
@@ -38,6 +38,10 @@ Choose a dedicated service address that the provider can deliver to every candid
   [Availability][do-availability] and [Reserved IP limits][do-limits]
 - **On Google Cloud,** choose an address outside the subnet ranges visible to the VPC and enable
   IP forwarding (`canIpForward`) on each candidate VM. [Google Cloud route interactions][gcp-order]
+- **On Nebius,** reserve one public IPv4 address in the project that owns the VMs. The simplest
+  setup uses a subnet-scoped allocation and two VMs in that subnet. Leave the standby VM's public
+  IP unassigned. Nebius maps the public address to the active interface's private IPv4 address
+  through one-to-one NAT. [VM networking][nebius-network]
 - **On OCI,** reserve a single private IPv4 or IPv6 address **inside the subnet** shared by the
   candidate VNICs. Use a dedicated secondary address. After takeover, configure the address on
   the active guest's VNIC and remove it from the previous guest. [OCI reservations][oci-reserve]
@@ -242,6 +246,36 @@ either operation requires `compute.globalOperations.get`.
 On an IPv6-only VM, set `GCE_METADATA_HOST=metadata.google.internal` so instance discovery and
 service account credentials use the metadata server's DNS name. [Metadata endpoints][gcp-metadata]
 
+### Nebius AI Cloud
+
+Use the VM's attached service account or a configured Nebius CLI profile. Set `NEBIUS_PROFILE`
+to select a named profile. For a short-lived IAM token, set `NEBIUS_IAM_TOKEN`. On a Nebius VM,
+the CLI gets the instance ID from metadata. For a remote target, pass its full instance ID.
+The CLI discovers the project from that VM. [SDK authentication][nebius-auth] and
+[VM metadata][nebius-metadata]
+
+```sh
+cloud-floating-ip -o nebius -t "$NEBIUS_INSTANCE_ID" -i 203.0.113.8 preempt --dry-run
+```
+
+Use a static public IPv4 allocation. For a subnet-scoped allocation, the candidate interface must
+be in that subnet. For an allocation from a shared pool, the candidate subnet must have access to
+that address in the pool. If several interfaces qualify, pass an interface name, such as
+`--interface eth1`, a subnet ID, or the interface's private IPv4 address with `--target-ip`.
+A VM can have only one public IP across all its interfaces. [Allocations][nebius-allocation] and
+[VM networking][nebius-network]
+
+`preempt` first checks the target. If Nebius created the static address with the source VM, the
+CLI pins the allocation by ID so it survives detachment. It detaches the address, then attaches
+the same allocation to the target. **Traffic is interrupted between those two operations.**
+If attachment fails, rerun `preempt` for the intended target. `destroy` detaches the address
+and keeps its allocation. Nebius may reclaim a public address after 30 days without an
+assignment. [Migrate a static public IP][nebius-network]
+
+Grant access to read both VMs and list and read VPC allocations in their project. For shared
+pools, the CLI also reads the candidate subnets. Changes require permission to update the
+affected VMs and read their operation results. [Nebius API reference][nebius-api]
+
 ### Oracle Cloud Infrastructure
 
 Reserve the service address in the subnet's **IP administration** tab. Both VNICs must belong
@@ -296,13 +330,18 @@ Run `cloud-floating-ip --help` for the complete list of options.
 
 Run `make tools` to install golangci-lint and add the Go binary directory to your `PATH`.
 Use `make fmt` to format the code and `make check` to run the same checks as CI. The tests use
-local HTTP fixtures and run without cloud credentials.
+local HTTP and gRPC servers and run without cloud credentials.
 
 Pushing a semantic version tag such as `v1.2.3` runs the checks on the tagged commit. Once they
 pass, GitHub Actions publishes the four Linux and macOS binaries and their SHA-256 checksums.
 A tag such as `v1.2.3-rc.1` publishes a prerelease.
 
 [releases]: https://github.com/bpineau/cloud-floating-ip/releases
+[nebius-network]: https://docs.nebius.com/compute/virtual-machines/network
+[nebius-allocation]: https://docs.nebius.com/cli/reference/vpc/allocation/create
+[nebius-metadata]: https://docs.nebius.com/compute/virtual-machines/instance-metadata
+[nebius-auth]: https://docs.nebius.com/sdk/go/install-auth
+[nebius-api]: https://api.nebius.cloud/openapi
 [ali-auth]:
   https://www.alibabacloud.com/help/en/sdk/developer-reference/v2-manage-go-access-credentials
 [ali-forward]: https://www.alibabacloud.com/help/en/ecs/user-guide/source-and-destination-check

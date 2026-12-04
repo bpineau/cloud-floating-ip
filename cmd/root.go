@@ -16,6 +16,7 @@ import (
 	"github.com/bpineau/cloud-floating-ip/internal/doip"
 	"github.com/bpineau/cloud-floating-ip/internal/ec2route"
 	"github.com/bpineau/cloud-floating-ip/internal/gceroute"
+	"github.com/bpineau/cloud-floating-ip/internal/nebiusip"
 	"github.com/bpineau/cloud-floating-ip/internal/ociip"
 	"github.com/bpineau/cloud-floating-ip/internal/route"
 )
@@ -53,10 +54,10 @@ func newCommand() *cobra.Command {
 	f := root.PersistentFlags()
 	f.StringP("config", "c", "", "configuration file (defaults to /etc/cloud-floating-ip.yaml)")
 	f.StringP("ip", "i", "", "floating IPv4 or IPv6 address")
-	f.StringP("hoster", "o", "", "cloud provider (alibaba, aws, azure, digitalocean, gce, or "+
-		"oci, autodetected)")
+	f.StringP("hoster", "o", "", "cloud provider (alibaba, aws, azure, digitalocean, gce, "+
+		"nebius, or oci, autodetected)")
 	f.StringP("instance", "t", "", "instance ID, numeric Droplet ID, or GCE VM name")
-	f.StringP("interface", "f", "", "network interface ID or Azure/GCE interface name")
+	f.StringP("interface", "f", "", "network interface ID or Azure/GCE/Nebius interface name")
 	f.StringP("subnet", "s", "", "subnet or vSwitch ID, or Azure/GCE subnet name")
 	f.StringP("target-ip", "g", "", "private IPv4 or assigned IPv6 address of the interface")
 	f.StringP("region", "r", "", "Alibaba Cloud, AWS, or OCI region")
@@ -102,11 +103,8 @@ func run(cmd *cobra.Command, _ []string) error {
 
 func discover(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
 	var localID string
-	if o.Provider == "" && metadata.OnGCEWithContext(ctx) {
-		o.Provider = "gce"
-	}
 	if o.Provider == "" {
-		vm, err := detect(ctx)
+		vm, err := detect(ctx, metadata.OnGCEWithContext(ctx), probe)
 		if err != nil {
 			p, awsErr := ec2route.Plan(ctx, o, op)
 			if awsErr != nil {
@@ -132,6 +130,8 @@ func discover(ctx context.Context, o route.Options, op route.Operation) (route.P
 		return azureroute.Plan(ctx, o, op)
 	case "digitalocean":
 		return doip.Plan(ctx, o, op)
+	case "nebius":
+		return nebiusip.Plan(ctx, o, op)
 	case "oci":
 		return ociip.Plan(ctx, o, op, localID)
 	case "gce":
@@ -150,26 +150,23 @@ type localVM struct {
 
 // Probe independent metadata services under one deadline so adding providers does not
 // increase the wait on EC2 or on machines without a metadata service.
-func detect(ctx context.Context) (localVM, error) {
+func detect(
+	ctx context.Context, onGCE bool, lookup func(context.Context, string) localVM,
+) (localVM, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	providers := [...]string{"alibaba", "azure", "digitalocean", "oci"}
+	if onGCE {
+		// A compatible metadata server can pass Google's probe. A Nebius
+		// instance ID from the provider's own endpoint takes precedence.
+		if vm := lookup(ctx, "nebius"); vm.err == nil {
+			return vm, nil
+		}
+		return localVM{provider: "gce"}, nil
+	}
+	providers := [...]string{"alibaba", "azure", "digitalocean", "nebius", "oci"}
 	out := make(chan localVM, len(providers))
 	for _, name := range providers {
-		go func() {
-			vm := localVM{provider: name}
-			switch name {
-			case "alibaba":
-				vm.id, vm.region, vm.err = aliroute.LocalInstance(ctx)
-			case "azure":
-				vm.id, vm.err = azureroute.LocalInstance(ctx)
-			case "digitalocean":
-				vm.id, vm.err = doip.LocalInstance(ctx)
-			case "oci":
-				vm.id, vm.err = ociip.LocalInstance(ctx)
-			}
-			out <- vm
-		}()
+		go func() { out <- lookup(ctx, name) }()
 	}
 	var errs []error
 	for range providers {
@@ -180,4 +177,21 @@ func detect(ctx context.Context) (localVM, error) {
 		errs = append(errs, fmt.Errorf("%s: %w", vm.provider, vm.err))
 	}
 	return localVM{}, errors.Join(errs...)
+}
+
+func probe(ctx context.Context, provider string) localVM {
+	vm := localVM{provider: provider}
+	switch provider {
+	case "alibaba":
+		vm.id, vm.region, vm.err = aliroute.LocalInstance(ctx)
+	case "azure":
+		vm.id, vm.err = azureroute.LocalInstance(ctx)
+	case "digitalocean":
+		vm.id, vm.err = doip.LocalInstance(ctx)
+	case "nebius":
+		vm.id, vm.err = nebiusip.LocalInstance(ctx)
+	case "oci":
+		vm.id, vm.err = ociip.LocalInstance(ctx)
+	}
+	return vm
 }

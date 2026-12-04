@@ -32,10 +32,10 @@ func (o Options) Validate() error {
 		return errors.New("--target-ip requires a unicast IPv4 or IPv6 address")
 	}
 	switch o.Provider {
-	case "", "alibaba", "aws", "azure", "digitalocean", "gce", "oci":
+	case "", "alibaba", "aws", "azure", "digitalocean", "gce", "nebius", "oci":
 	default:
 		return fmt.Errorf("unknown provider %q (choose alibaba, aws, azure, "+
-			"digitalocean, gce, or oci)", o.Provider)
+			"digitalocean, gce, nebius, or oci)", o.Provider)
 	}
 	if o.Interface != "" && o.Subnet != "" || o.TargetIP.IsValid() &&
 		(o.Interface != "" || o.Subnet != "") {
