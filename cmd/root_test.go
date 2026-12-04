@@ -33,6 +33,16 @@ func TestConfigPrecedence(t *testing.T) {
 	}
 }
 
+func TestAzureTarget(t *testing.T) {
+	c := newCommand()
+	c.SetArgs([]string{"preempt", "--hoster", "azure", "--ip", "fd42::50",
+		"--instance", "not-an-arm-id", "--dry-run"})
+	err := c.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "--instance") {
+		t.Fatalf("expected an Azure VM resource ID error, got %v", err)
+	}
+}
+
 func TestCommandRejectsInvalidInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"--ip", "fe80::1", "preempt"},

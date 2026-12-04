@@ -31,8 +31,10 @@ func (o Options) Validate() error {
 	if o.TargetIP.IsValid() && !routable(o.TargetIP) {
 		return errors.New("--target-ip requires a unicast IPv4 or IPv6 address")
 	}
-	if o.Provider != "" && o.Provider != "aws" && o.Provider != "gce" {
-		return fmt.Errorf("unknown provider %q (choose aws or gce)", o.Provider)
+	switch o.Provider {
+	case "", "aws", "azure", "gce":
+	default:
+		return fmt.Errorf("unknown provider %q (choose aws, azure, or gce)", o.Provider)
 	}
 	if o.Interface != "" && o.Subnet != "" || o.TargetIP.IsValid() &&
 		(o.Interface != "" || o.Subnet != "") {

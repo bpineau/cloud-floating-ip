@@ -1,7 +1,7 @@
 # cloud-floating-ip
 
-Give clients a stable IPv4 or IPv6 address to reach a service as it moves between EC2 instances
-or Google Compute Engine VMs. Run `preempt` on the instance that should receive traffic. The CLI
+Give clients a stable IPv4 or IPv6 address to reach a service as it moves between VMs on
+AWS, Azure, or Google Cloud. Run `preempt` on the instance that should receive traffic. The CLI
 points a host route (`/32` for IPv4, `/128` for IPv6) at that instance's network interface.
 For a dual-stack service, run the command once per address. The two routes move independently.
 
@@ -12,8 +12,8 @@ filenames use `linux` or `darwin` (macOS), and `amd64` or `arm64`. Each release 
 available for that version. Verify the download against the accompanying SHA-256 checksum file,
 then install it under the name `cloud-floating-ip` in a directory on your `PATH`.
 
-IPv6 support was added after v0.1.0. To build this checkout, use the Go version in `go.mod`
-and run `make install`.
+Azure and IPv6 support were added after v0.1.0. To build this checkout, use the Go version in
+`go.mod` and run `make install`.
 For a binary in the current directory, run `make build` and invoke `./cloud-floating-ip`.
 
 ## Prepare the network and instances
@@ -25,6 +25,10 @@ reserve it for this purpose. Each candidate interface needs an address of the sa
   source/destination checks on each network interface that might receive traffic for the address.
   Identify the route tables used by your clients' subnets. AWS reserves `fd00:ec2::/32` for its
   own services. [AWS subnet route tables][aws-tables] and [overlay IP routing][aws-overlay]
+- **On Azure,** choose a service address outside the subnet ranges. Enable IP forwarding on each
+  candidate VM's network interface and associate a route table with each client subnet. For an
+  IPv6 service, use dual-stack VMs and subnets. [Azure routing][azure-routing] and
+  [IPv6 networking][azure-ipv6]
 - **On Google Cloud,** choose an address outside the subnet ranges visible to the VPC and enable
   IP forwarding (`canIpForward`) on each candidate VM. [Google Cloud route interactions][gcp-order]
 
@@ -67,8 +71,9 @@ service at the floating address **from a client** to verify that traffic reaches
 
 Specify the provider and instance location when running remotely. If several interfaces support
 the floating address's IP version, select one with `--interface`, `--subnet`, or `--target-ip`.
-Use the interface's primary internal IPv4 address or one of its assigned IPv6 addresses for
+Use the interface's private IPv4 address or one of its assigned IPv6 addresses for
 `--target-ip`. Either can identify a dual-stack interface. Use `--ip` for the floating address.
+On AWS and Google Cloud, use the primary private address for an IPv4 selector.
 
 ```sh
 cloud-floating-ip -o aws -r eu-west-1 -t i-0123456789abcdef0 -i 10.200.0.50 \
@@ -108,6 +113,41 @@ On an IPv6-only host, set `AWS_USE_DUALSTACK_ENDPOINT=true` to reach the EC2 API
 To use IPv6 for instance discovery and role credentials, enable the instance's IPv6 metadata
 endpoint and set `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6`.
 [SDK endpoint settings][aws-endpoints] and [IMDS settings][aws-imds]
+
+### Azure
+
+On an Azure VM, the CLI reads the local VM's resource ID from the Instance Metadata Service.
+To target a remote VM, pass its full Azure Resource Manager ID to `--instance`. Use a managed
+identity on Azure or sign in with `az login` for local use. The CLI uses the Azure SDK's
+`DefaultAzureCredential`. The provider supports standalone VMs in the Azure public cloud.
+[VM metadata][azure-metadata] and [Azure SDK authentication][azure-auth]
+
+By default, the CLI updates every distinct route table associated with a subnet in the selected
+interface's virtual network. Subnets without a route table keep their system routes. To limit the
+scope, repeat `--table` with the full IDs of the client route tables. A table can be shared across
+virtual networks. Updating it affects **all** its associated subnets, so each client subnet must
+be able to reach the next hop. The VM, interfaces, and tables can be in different resource groups.
+[Route table associations][azure-tables]
+
+```sh
+vm=$(az vm show -g app-rg -n service-b --query id -o tsv)
+table=$(az network route-table show -g net-rg -n clients --query id -o tsv)
+cloud-floating-ip -o azure -t "$vm" --table "$table" -i fd42:1234:5678::50 preempt --dry-run
+```
+
+The CLI creates or updates a single user-defined route in each selected table. Its next hop is
+`VirtualAppliance` with the selected interface's private IP address of the matching family.
+Reserve route names beginning with `cloud-floating-ip-` for the CLI. A conflicting name or another
+route with the same destination stops the command before any writes. After each change, the CLI
+waits for Azure to finish the operation. [Routes API][azure-routes]
+
+For discovery, grant read access to the VM and its instance view, its network interfaces, the
+virtual network's subnets, and the routes in the selected tables. Takeover requires
+`Microsoft.Network/routeTables/routes/write`. Removal requires
+`Microsoft.Network/routeTables/routes/delete`.
+For both operations, the identity also needs permission to read the asynchronous operation status
+and result. Grant those permissions at a scope that covers the operation URL Azure returns.
+[Networking permissions][azure-rbac] and [tracking asynchronous operations][azure-async]
 
 ### Google Cloud
 
@@ -174,6 +214,15 @@ A tag such as `v1.2.3-rc.1` publishes a prerelease.
 [aws-imds]: https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html
 [aws-overlay]:
   https://docs.aws.amazon.com/sap/latest/sap-hana/sap-oip-sap-on-aws-high-availability-setup.html
+[azure-auth]: https://learn.microsoft.com/azure/developer/go/sdk/authentication/credential-chains
+[azure-metadata]: https://learn.microsoft.com/azure/virtual-machines/instance-metadata-service
+[azure-routing]: https://learn.microsoft.com/azure/virtual-network/virtual-networks-udr-overview
+[azure-ipv6]: https://learn.microsoft.com/azure/virtual-network/ip-services/ipv6-overview
+[azure-tables]: https://learn.microsoft.com/azure/virtual-network/manage-route-table
+[azure-routes]: https://learn.microsoft.com/rest/api/virtualnetwork/routes/create-or-update
+[azure-rbac]: https://learn.microsoft.com/azure/role-based-access-control/permissions/networking
+[azure-async]:
+  https://learn.microsoft.com/azure/azure-resource-manager/management/async-operations
 [gcp-order]: https://cloud.google.com/vpc/docs/routes#subnet-static-interactions
 [gcp-metadata]: https://cloud.google.com/compute/docs/metadata/overview#metadata_server_endpoints
 [gcp-guest]: https://cloud.google.com/vpc/docs/configure-routing-additional-interface

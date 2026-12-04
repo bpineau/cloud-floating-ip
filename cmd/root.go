@@ -11,6 +11,7 @@ import (
 	"cloud.google.com/go/compute/metadata"
 	"github.com/spf13/cobra"
 
+	"github.com/bpineau/cloud-floating-ip/internal/azureroute"
 	"github.com/bpineau/cloud-floating-ip/internal/ec2route"
 	"github.com/bpineau/cloud-floating-ip/internal/gceroute"
 	"github.com/bpineau/cloud-floating-ip/internal/route"
@@ -49,13 +50,13 @@ func newCommand() *cobra.Command {
 	f := root.PersistentFlags()
 	f.StringP("config", "c", "", "configuration file (defaults to /etc/cloud-floating-ip.yaml)")
 	f.StringP("ip", "i", "", "floating IPv4 or IPv6 address")
-	f.StringP("hoster", "o", "", "cloud provider (aws or gce)")
-	f.StringP("instance", "t", "", "EC2 instance ID or GCE instance name")
-	f.StringP("interface", "f", "", "AWS network interface ID or GCE interface name")
-	f.StringP("subnet", "s", "", "AWS subnet ID or GCE subnet name")
-	f.StringP("target-ip", "g", "", "primary IPv4 or assigned IPv6 address of the interface")
+	f.StringP("hoster", "o", "", "cloud provider (aws, azure, or gce)")
+	f.StringP("instance", "t", "", "EC2 instance ID, Azure VM resource ID, or GCE VM name")
+	f.StringP("interface", "f", "", "AWS network interface ID or Azure/GCE interface name")
+	f.StringP("subnet", "s", "", "AWS subnet ID or Azure/GCE subnet name")
+	f.StringP("target-ip", "g", "", "private IPv4 or assigned IPv6 address of the interface")
 	f.StringP("region", "r", "", "AWS region")
-	f.StringSliceP("table", "b", nil, "AWS route table ID (repeat to select multiple tables)")
+	f.StringSliceP("table", "b", nil, "AWS or Azure route table ID (repeatable)")
 	f.BoolP("ignore-main-table", "m", false, "skip the main AWS route table")
 	f.StringP("project", "p", "", "ID of the project that owns the GCE instance")
 	f.StringP("zone", "z", "", "zone of the GCE instance")
@@ -96,11 +97,33 @@ func run(cmd *cobra.Command, _ []string) error {
 }
 
 func discover(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
-	if o.Provider == "gce" || o.Provider == "" && metadata.OnGCEWithContext(ctx) {
+	if o.Provider == "" && metadata.OnGCEWithContext(ctx) {
+		o.Provider = "gce"
+	}
+	switch o.Provider {
+	case "aws":
+		return ec2route.Plan(ctx, o, op)
+	case "azure":
+		return azureroute.Plan(ctx, o, op)
+	case "gce":
 		if len(o.Tables) > 0 || o.IgnoreMain {
-			return route.Plan{}, errors.New("route table flags apply only to AWS")
+			return route.Plan{}, errors.New("GCE does not use route tables")
 		}
 		return gceroute.Plan(ctx, o, op)
 	}
-	return ec2route.Plan(ctx, o, op)
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	id, azureErr := azureroute.LocalInstance(probe)
+	cancel()
+	if azureErr == nil {
+		if o.Instance == "" {
+			o.Instance = id
+		}
+		return azureroute.Plan(ctx, o, op)
+	}
+	p, err := ec2route.Plan(ctx, o, op)
+	if err != nil {
+		return p, fmt.Errorf("%w (Azure metadata probe: %v, "+
+			"set --hoster to select a provider)", err, azureErr)
+	}
+	return p, nil
 }
