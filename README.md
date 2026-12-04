@@ -108,6 +108,64 @@ the intended interface. On Linux, run `ip route get CLIENT_IP from 10.200.0.50` 
 address. On Compute Engine, the guest's default route normally uses `nic0`.
 [Routing for additional interfaces][gcp-guest]
 
+### Automate takeover with Keepalived
+
+On two Linux EC2 instances, Keepalived can elect which VM should receive traffic for
+`10.200.0.50`. Configure the address on loopback on both VMs and disable source/destination
+checks as described [above](#prepare-the-network-and-instances). Give each VM an instance role
+with the [EC2 route permissions](#aws). Use the same
+[`/etc/cloud-floating-ip.yaml`](#configuration) on both, with the service IP and client route
+table. Omit `instance` so each VM targets itself through metadata.
+
+Install the binary at `/usr/local/bin/cloud-floating-ip` and create an unprivileged
+`keepalived_script` account that can read the configuration. On each VM, preview the takeover
+as that account. Check that any planned changes name the expected route table and interface.
+
+```sh
+sudo -u keepalived_script /usr/local/bin/cloud-floating-ip preempt --dry-run
+```
+
+For Keepalived 2.2.8 or later, put the following in `/etc/keepalived/keepalived.conf` on VM A.
+Replace `eth0` and the two private peer addresses with your own. Allow VRRP (IP protocol 112)
+between the peers in both directions in the security groups and host firewalls.
+
+```conf
+global_defs {
+    enable_script_security
+    script_user keepalived_script
+}
+
+vrrp_instance SERVICE {
+    state BACKUP
+    interface eth0
+    version 2
+    virtual_router_id 51
+    priority 150
+    advert_int 1
+    unicast_src_ip 10.0.1.10
+    unicast_peer {
+        10.0.1.11
+    }
+    no_virtual_ipaddress
+    notify_master "/usr/local/bin/cloud-floating-ip preempt"
+}
+```
+
+On VM B, swap the source and peer addresses and set `priority 100`. Both start in `BACKUP`.
+The elected `MASTER` runs `preempt`. The service address stays on both loopbacks. Leave
+`destroy` out of the backup, fault, and stop hooks. A late notification from the former master
+could otherwise delete the route after its peer has taken over. If the peers lose contact,
+both can elect themselves. If you need to guarantee a single writer during a network partition,
+use fencing to prevent the isolated VM from changing the route. To trigger a handover when the
+local application fails, add a service health check with `track_script`.
+[Keepalived configuration reference][keepalived-conf]
+
+Run `sudo keepalived --config-test` on both VMs before starting the daemons. Once VM A reports
+`primary`, stop Keepalived on A. Confirm that `cloud-floating-ip status` on B reports `primary`
+and that a client reaches the service on B at `10.200.0.50`. Restart Keepalived on A to test
+failback to the higher-priority VM. If a cloud API call fails, check which VM is still `MASTER`
+before rerunning `preempt` there.
+
 ## Provider behavior and permissions
 
 ### Alibaba Cloud
@@ -348,6 +406,7 @@ pass, GitHub Actions publishes the four Linux and macOS binaries and their SHA-2
 A tag such as `v1.2.3-rc.1` publishes a prerelease.
 
 [releases]: https://github.com/bpineau/cloud-floating-ip/releases
+[keepalived-conf]: https://keepalived.org/documentation/keepalived-conf/
 [nebius-network]: https://docs.nebius.com/compute/virtual-machines/network
 [nebius-allocation]: https://docs.nebius.com/cli/reference/vpc/allocation/create
 [nebius-metadata]: https://docs.nebius.com/compute/virtual-machines/instance-metadata
