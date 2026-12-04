@@ -42,7 +42,8 @@ func TestStatusAndDryRunOnEC2(t *testing.T) {
 </item></instancesSet></item></reservationSet></DescribeInstancesResponse>`)
 			case "DescribeRouteTables":
 				_, _ = fmt.Fprint(w, `<DescribeRouteTablesResponse><routeTableSet>
-<item><routeTableId>rtb-a</routeTableId><routeSet><item>
+<item><routeTableId>rtb-a</routeTableId><associationSet><item><main>true</main></item>
+</associationSet><routeSet><item>
 <destinationCidrBlock>10.0.0.1/32</destinationCidrBlock>
 <networkInterfaceId>eni-a</networkInterfaceId>
 <origin>CreateRoute</origin><state>active</state></item></routeSet></item>

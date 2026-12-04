@@ -140,10 +140,11 @@ and `vpc:ModifyRouteEntry`. Removal needs `vpc:DeleteRouteEntry`.
 
 ### AWS
 
-By default, the CLI manages the host route in every subnet route table in the target interface's
-VPC, including the main table. Repeat `--table` to limit changes to specific tables, or use
-`--ignore-main-table` to skip the main table. Gateway route tables are excluded. If any requested
-table falls outside this scope, the command fails before changing any routes.
+By default, the CLI manages the main route table and tables associated with a subnet in the
+target interface's VPC. Repeat `--table` to select specific tables, including an unassociated
+table you are preparing for a subnet. Use `--ignore-main-table` to skip the main table.
+Gateway route tables are excluded. If any requested table falls outside this scope, the command
+fails before changing any routes.
 
 EC2 creates missing routes and replaces existing routes in place, one table at a time. Individual
 routes have no ownership tags. The CLI treats a static host route for the floating address to any
@@ -231,9 +232,16 @@ in place of dots (for example, `10-200-0-50`) or the IPv6 address as 32 lowercas
 Reserve that name in the network project. The CLI also recognizes older IPv4 routes that use
 the instance name as the next hop for `nic0`. [VMs with multiple interfaces][gcp-nics]
 
+`status` checks the named route. If another static route to the same host points to a different
+VM, a higher priority can send traffic to that VM, and an equal priority can split traffic
+between them. Reserve the host prefix for the service or give fallback routes a lower priority
+(a larger numeric value). [Google Cloud routing order][gcp-routing-order]
+
 Compute Engine requires deleting and recreating a static route to change its next hop. The CLI
 waits for the deletion to finish before creating the replacement. **Traffic can be interrupted
-during the switch.** If creation fails, rerun `preempt` to restore the route.
+during the switch.** If creation fails after deletion, rerun `preempt` to restore the route
+at the default priority of 1000 with an empty description. If your service requires a custom
+priority, recreate the named route with that priority before retrying.
 [Compute Engine Routes API][gcp-routes]
 
 Use Application Default Credentials, such as the VM's attached service account. Grant
@@ -265,9 +273,10 @@ that address in the pool. If several interfaces qualify, pass an interface name,
 A VM can have only one public IP across all its interfaces. [Allocations][nebius-allocation] and
 [VM networking][nebius-network]
 
-`preempt` first checks the target. If Nebius created the static address with the source VM, the
-CLI pins the allocation by ID so it survives detachment. It detaches the address, then attaches
-the same allocation to the target. **Traffic is interrupted between those two operations.**
+`preempt` first checks that the target interface has a private IPv4 for NAT. If Nebius created
+the static address with the source VM, the CLI pins the allocation by ID so it survives
+detachment. It detaches the address, then attaches the same allocation to the target.
+**Traffic is interrupted between those two operations.**
 If attachment fails, rerun `preempt` for the intended target. `destroy` detaches the address
 and keeps its allocation. Nebius may reclaim a public address after 30 days without an
 assignment. [Migrate a static public IP][nebius-network]
@@ -297,7 +306,8 @@ cloud-floating-ip -o oci -t "$INSTANCE_OCID" -r us-phoenix-1 \
 
 `preempt` assigns the reservation to the selected VNIC in one API call. `destroy` detaches it
 from its current owner and keeps it reserved for the next takeover. A detached reservation
-reports `standby`. A missing reservation is a configuration error. Both writes check the
+reports `standby`. For IPv6, the CLI waits for provisioning to finish and checks the resulting
+VNIC assignment. A missing reservation is a configuration error. Both writes check the
 reservation's ETag. If another writer changed it, rerun `status` before retrying.
 Configure the guest separately when ownership changes. [Moving an IPv6 address][oci-ipv6]
 
@@ -312,7 +322,8 @@ or `Ipv6VnicDetach`. Scope access to the compartments that contain these resourc
 Command-line flags take precedence over `CFI_` environment variables, which in turn override the
 configuration file. The default file is `/etc/cloud-floating-ip.yaml`. To use another file, set
 `--config` or `CFI_CONFIG`. Environment variable names use uppercase letters and underscores, so
-`--target-ip` becomes `CFI_TARGET_IP`.
+`--target-ip` becomes `CFI_TARGET_IP`. Omit target selectors to use automatic discovery.
+An explicitly empty selector, table list, or `dry-run` setting is a configuration error.
 
 For example, with this configuration, `cloud-floating-ip preempt` updates a single AWS route table.
 
@@ -374,6 +385,7 @@ A tag such as `v1.2.3-rc.1` publishes a prerelease.
 [azure-async]:
   https://learn.microsoft.com/azure/azure-resource-manager/management/async-operations
 [gcp-order]: https://cloud.google.com/vpc/docs/routes#subnet-static-interactions
+[gcp-routing-order]: https://docs.cloud.google.com/vpc/docs/routes#routing_order
 [gcp-metadata]: https://cloud.google.com/compute/docs/metadata/overview#metadata_server_endpoints
 [gcp-guest]: https://cloud.google.com/vpc/docs/configure-routing-additional-interface
 [gcp-nics]: https://cloud.google.com/vpc/docs/multiple-interfaces-concepts

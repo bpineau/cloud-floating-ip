@@ -104,8 +104,9 @@ func ready(vm *compute.Instance, to, from endpoint) (int, error) {
 	if vm.GetStatus().GetState() != compute.InstanceStatus_RUNNING {
 		return -1, fmt.Errorf("target VM %s must be running", to.vm)
 	}
-	if observed(vm, to.nic) == nil {
-		return -1, fmt.Errorf("missing interface status for %s on %s", to.nic, to.vm)
+	ip := address(observed(vm, to.nic).GetIpAddress().GetAddress())
+	if !ip.Is4() || !ip.IsGlobalUnicast() {
+		return -1, fmt.Errorf("no usable private IPv4 on %s of %s", to.nic, to.vm)
 	}
 	// Compute allows one public IP per VM, even on a VM with several NICs.
 	for _, n := range vm.GetSpec().GetNetworkInterfaces() {

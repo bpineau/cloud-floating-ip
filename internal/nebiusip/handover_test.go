@@ -324,6 +324,18 @@ func TestTargetChangesBeforeDetach(t *testing.T) {
 	}
 }
 
+func TestMissingTargetAddressKeepsSourceAssignment(t *testing.T) {
+	sdk, s, o := setup(t)
+	p, err := plan(t.Context(), sdk, o, route.Preempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.vms["target"].Status.NetworkInterfaces[1].IpAddress = nil
+	if err := p.Apply(t.Context(), io.Discard, false); err == nil || len(s.writes) != 0 {
+		t.Fatalf("target without a private IPv4: writes %v, error %v", s.writes, err)
+	}
+}
+
 func TestDependentAllocation(t *testing.T) {
 	sdk, s, o := setup(t)
 	pub := s.vms["source"].Spec.NetworkInterfaces[1].PublicIpAddress

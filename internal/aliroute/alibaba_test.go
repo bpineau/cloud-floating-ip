@@ -302,3 +302,39 @@ func TestScopeAndForwarding(t *testing.T) {
 		t.Fatalf("out-of-scope writes: %v, %v", f.writes, err)
 	}
 }
+
+func TestCredentialLookupHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		<-release
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer s.Close()
+	defer close(release)
+	for _, k := range []string{"ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+		"ALIBABA_CLOUD_ROLE_ARN"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("ALIBABA_CLOUD_CLI_PROFILE_DISABLED", "true")
+	t.Setenv("ALIBABA_CLOUD_ECS_METADATA_DISABLED", "true")
+	t.Setenv("ALIBABA_CLOUD_CREDENTIALS_FILE", t.TempDir()+"/missing")
+	t.Setenv("ALIBABA_CLOUD_CREDENTIALS_URI", s.URL)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := Plan(ctx, route.Options{IP: netip.MustParseAddr("10.0.0.50"),
+			Instance: "i-test", Region: "cn-test"}, route.Status)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("credential lookup: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not interrupt credential lookup")
+	}
+}

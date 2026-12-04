@@ -108,12 +108,18 @@ func plan(
 }
 
 func eligible(table types.RouteTable, o route.Options, id string) bool {
+	servesSubnets := false
 	for _, a := range table.Associations {
-		if a.GatewayId != nil || o.IgnoreMain && aws.ToBool(a.Main) {
+		main := aws.ToBool(a.Main)
+		if a.GatewayId != nil || a.PublicIpv4Pool != nil || o.IgnoreMain && main {
 			return false
 		}
+		servesSubnets = servesSubnets || main || a.SubnetId != nil
 	}
-	return len(o.Tables) == 0 || slices.Contains(o.Tables, id)
+	if len(o.Tables) > 0 {
+		return slices.Contains(o.Tables, id)
+	}
+	return servesSubnets
 }
 
 func target(

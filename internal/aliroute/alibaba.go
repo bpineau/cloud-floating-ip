@@ -55,11 +55,43 @@ func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan,
 	if err != nil {
 		return route.Plan{}, err
 	}
-	api, err := newClients(&openapi.Config{Credential: cred, RegionId: &o.Region})
+	api, err := newClients(&openapi.Config{
+		Credential: commandCredential{cred, ctx}, RegionId: &o.Region,
+	})
 	if err != nil {
 		return route.Plan{}, err
 	}
 	return api.plan(ctx, o, op)
+}
+
+// The SDK retrieves credentials without passing the API request's context.
+type commandCredential struct {
+	credentials.Credential
+	ctx context.Context
+}
+
+func (c commandCredential) GetCredential() (*credentials.CredentialModel, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		model *credentials.CredentialModel
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		model, err := c.Credential.GetCredential()
+		done <- result{model, err}
+	}()
+	select {
+	case <-c.ctx.Done():
+		return nil, c.ctx.Err()
+	case r := <-done:
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
+		return r.model, r.err
+	}
 }
 
 func newClients(cfg *openapi.Config) (*clients, error) {

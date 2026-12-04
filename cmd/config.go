@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,8 +26,9 @@ func readConfig(flags *pflag.FlagSet) (settings, error) {
 	v := viper.New()
 	v.SetEnvPrefix("CFI")
 	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	v.AllowEmptyEnv(true)
 	v.AutomaticEnv()
-	if err := v.BindPFlags(flags); err != nil {
+	if err := v.BindPFlag("config", flags.Lookup("config")); err != nil {
 		return settings{}, err
 	}
 	file := v.GetString("config")
@@ -41,6 +43,11 @@ func readConfig(flags *pflag.FlagSet) (settings, error) {
 		return settings{}, fmt.Errorf("read configuration: %w", err)
 	}
 
+	// Capture explicit file keys before bound flag defaults appear in AllKeys.
+	fileKeys := v.AllKeys()
+	if err := v.BindPFlags(flags); err != nil {
+		return settings{}, err
+	}
 	var cfg settings
 	// An empty YAML object would otherwise decode to an absent interface selector.
 	if _, ok := v.Get("target-ip").(string); !ok {
@@ -54,8 +61,37 @@ func readConfig(flags *pflag.FlagSet) (settings, error) {
 	if err := v.UnmarshalExact(&cfg, viper.DecodeHook(decode)); err != nil {
 		return settings{}, fmt.Errorf("invalid configuration: %w", err)
 	}
+	if err := validateExplicitOptions(v, fileKeys, cfg.Tables); err != nil {
+		return settings{}, err
+	}
 	if cfg.Timeout <= 0 {
 		return settings{}, errors.New("--timeout must be greater than zero")
 	}
 	return cfg, cfg.Validate()
+}
+
+// An empty setting must not select the local VM, widen the set of route tables,
+// or turn a preview into a write. Omitted settings keep their defaults.
+func validateExplicitOptions(v *viper.Viper, fileKeys, tables []string) error {
+	for _, key := range []string{
+		"hoster", "instance", "interface", "subnet", "target-ip", "region", "project",
+		"zone", "table", "dry-run",
+	} {
+		if !v.IsSet(key) {
+			if slices.Contains(fileKeys, key) {
+				return fmt.Errorf("--%s cannot be null", key)
+			}
+			continue
+		}
+		if key == "table" {
+			if len(tables) == 0 || slices.ContainsFunc(tables, func(id string) bool {
+				return strings.TrimSpace(id) == ""
+			}) {
+				return errors.New("--table requires a nonempty route table ID")
+			}
+		} else if strings.TrimSpace(v.GetString(key)) == "" {
+			return fmt.Errorf("--%s requires a nonempty value", key)
+		}
+	}
+	return nil
 }

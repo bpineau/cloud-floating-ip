@@ -73,19 +73,24 @@ func tablesXML(token string) string {
 <networkInterfaceId>%[3]s</networkInterfaceId><origin>CreateRoute</origin>
 <state>active</state></item>`, field, cidr, eni)
 	}
-	table := func(id, eni4, eni6 string) string {
-		return "<item><routeTableId>" + id + "</routeTableId><routeSet>" +
+	table := func(id, eni4, eni6, assoc string) string {
+		return "<item><routeTableId>" + id + "</routeTableId><associationSet>" +
+			assoc + "</associationSet><routeSet>" +
 			entry("destinationCidrBlock", "10.200.0.50/32", eni4) +
 			entry("destinationIpv6CidrBlock", "fd42::/64", "eni-other") +
 			entry("destinationIpv6CidrBlock", "fd42:0:0:0:0:0:0:50/128", eni6) +
 			"</routeSet></item>"
 	}
+	const main = "<item><main>true</main></item>"
+	const subnet = "<item><subnetId>subnet-client</subnetId></item>"
+	const edge = "<item><gatewayId>igw-123</gatewayId></item>"
 	if token == "" {
 		return "<nextToken>more</nextToken><routeTableSet>" +
-			table("rtb-a", "eni-old", "eni-old") + "</routeTableSet>"
+			table("rtb-a", "eni-old", "eni-old", main) + "</routeTableSet>"
 	}
-	return "<routeTableSet>" + table("rtb-b", "", "") +
-		table("rtb-c", "eni-a", "eni-b") + "</routeTableSet>"
+	return "<routeTableSet>" + table("rtb-b", "", "", subnet) +
+		table("rtb-c", "eni-a", "eni-b", subnet) + table("rtb-edge", "", "", edge) +
+		table("rtb-unused", "eni-staged", "eni-staged", "") + "</routeTableSet>"
 }
 
 type fixture struct {
@@ -150,6 +155,14 @@ func TestExplicitTableScope(t *testing.T) {
 	cfg.Tables = []string{"rtb-b", "rtb-missing"}
 	if _, err := plan(t.Context(), client, cfg, route.Preempt); err == nil {
 		t.Fatal("accepted a list that included a missing route table")
+	}
+	cfg.Tables = []string{"rtb-unused"}
+	if _, err := plan(t.Context(), client, cfg, route.Preempt); err != nil {
+		t.Fatalf("explicitly selected unused table: %v", err)
+	}
+	cfg.Tables = []string{"rtb-edge"}
+	if _, err := plan(t.Context(), client, cfg, route.Preempt); err == nil {
+		t.Fatal("accepted gateway route table")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/core"
 
@@ -141,6 +142,29 @@ func (c *clients) assign(ctx context.Context, ip netip.Addr, r reservation, next
 		}
 		return nil
 	}
+	confirmIPv6 := func(addr core.Ipv6, err error) error {
+		if err != nil {
+			return err
+		}
+		for addr.LifecycleState == core.Ipv6LifecycleStateProvisioning &&
+			value(addr.Id) == *r.id {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+			res, err := c.network.GetIpv6(ctx, core.GetIpv6Request{Ipv6Id: r.id})
+			if err != nil {
+				return err
+			}
+			addr = res.Ipv6
+		}
+		if addr.LifecycleState != core.Ipv6LifecycleStateAvailable {
+			return fmt.Errorf("IPv6 %s is %q after the assignment change",
+				ip, addr.LifecycleState)
+		}
+		return confirm(addr.Id, addr.VnicId, string(addr.IpState), nil)
+	}
 	switch {
 	case ip.Is4() && next != nil:
 		res, err := c.network.UpdatePrivateIp(ctx, core.UpdatePrivateIpRequest{
@@ -158,11 +182,11 @@ func (c *clients) assign(ctx context.Context, ip netip.Addr, r reservation, next
 			Ipv6Id: r.id, IfMatch: r.etag,
 			UpdateIpv6Details: core.UpdateIpv6Details{VnicId: next},
 		})
-		return confirm(res.Id, res.VnicId, string(res.IpState), err)
+		return confirmIPv6(res.Ipv6, err)
 	default:
 		res, err := c.network.Ipv6VnicDetach(ctx, core.Ipv6VnicDetachRequest{
 			Ipv6Id: r.id, IfMatch: r.etag,
 		})
-		return confirm(res.Id, res.VnicId, string(res.IpState), err)
+		return confirmIPv6(res.Ipv6, err)
 	}
 }

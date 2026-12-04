@@ -32,6 +32,7 @@ type fixture struct {
 	prefix                          int
 	primary, duplicate, staleResult bool
 	writes                          int
+	postWriteStates                 []string
 }
 
 func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -79,7 +80,7 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, []map[string]any{f.object()})
 	case path == f.endpoint+"/service" && r.Method == http.MethodGet:
 		w.Header().Set("etag", f.etag)
-		writeJSON(t, w, f.object())
+		writeJSON(t, w, f.response())
 	case path == f.endpoint+"/service" && r.Method == http.MethodPut,
 		path == f.endpoint+"/service/actions/detach" && r.Method == http.MethodPost:
 		if r.Header.Get("if-match") != f.etag {
@@ -99,7 +100,7 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 			f.owner = ""
 		}
 		f.writes++
-		result := f.object()
+		result := f.response()
 		if f.staleResult {
 			result["vnicId"], result["ipState"] = oldNIC, "ASSIGNED"
 		}
@@ -108,6 +109,15 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request %s %s", r.Method, r.URL)
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fixture) response() map[string]any {
+	ip := f.object()
+	if f.writes > 0 && len(f.postWriteStates) > 0 {
+		ip["lifecycleState"] = f.postWriteStates[0]
+		f.postWriteStates = f.postWriteStates[1:]
+	}
+	return ip
 }
 
 func (f *fixture) object() map[string]any {
@@ -216,6 +226,28 @@ func TestUnconfirmedAssignment(t *testing.T) {
 			if err := p.Apply(t.Context(), io.Discard, false); err == nil {
 				t.Errorf("%s %s reported success with the wrong owner", ip, op)
 			}
+		}
+	}
+}
+
+func TestIPv6WriteLifecycle(t *testing.T) {
+	for _, op := range []route.Operation{route.Preempt, route.Destroy} {
+		for _, final := range []string{"AVAILABLE", "TERMINATING"} {
+			t.Run(string(op)+"/"+final, func(t *testing.T) {
+				t.Parallel()
+				f, api, o := newFixture(t, "fd42::50")
+				f.postWriteStates = []string{"PROVISIONING", final}
+				p, err := api.plan(t.Context(), o, op)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = p.Apply(t.Context(), io.Discard, false)
+				if (err == nil) != (final == "AVAILABLE") ||
+					len(f.postWriteStates) != 0 || f.writes != 1 {
+					t.Fatalf("final %s: %v, unread states %v, writes %d",
+						final, err, f.postWriteStates, f.writes)
+				}
+			})
 		}
 	}
 }

@@ -35,6 +35,82 @@ func TestConfigPrecedence(t *testing.T) {
 	}
 }
 
+func TestEmptyTableScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+	}{
+		{"empty flag", "table: [rtb-client]", []string{"--table="}},
+		{"empty list", "table: []", nil},
+		{"empty object", "table: {}", nil},
+		{"null", "table:", nil},
+		{"empty string", "table: ''", nil},
+		{"empty ID", "table: [rtb-client, '']", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cfi.yaml")
+			data := "hoster: aws\nip: 10.200.0.50\n" + tc.config + "\n"
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			flags := newCommand().PersistentFlags()
+			args := append([]string{"--config", path}, tc.args...)
+			if err := flags.Parse(args); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readConfig(flags); err == nil ||
+				!strings.Contains(err.Error(), "--table") {
+				t.Fatalf("expected a table selection error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestNullDryRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfi.yaml")
+	data := []byte("ip: 10.200.0.50\ndry-run:\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	flags := newCommand().PersistentFlags()
+	if err := flags.Set("config", path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := readConfig(flags); err == nil {
+		t.Fatalf("null dry-run enabled real writes: dry-run=%v", cfg.DryRun)
+	}
+	if err := flags.Set("dry-run", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := readConfig(flags); err != nil || cfg.DryRun {
+		t.Fatalf("explicit false: dry-run=%v, error %v", cfg.DryRun, err)
+	}
+}
+
+func TestEmptyInstanceCannotSelectLocalVM(t *testing.T) {
+	t.Setenv("CFI_INSTANCE", "")
+	cmd := newCommand()
+	flags := cmd.PersistentFlags()
+	if err := flags.Parse([]string{"-i", "10.0.0.5"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(flags); err == nil || !strings.Contains(err.Error(), "--instance") {
+		t.Fatalf("expected empty environment selector error, got %v", err)
+	}
+	if err := flags.Set("instance", "i-target"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := readConfig(flags); err != nil || cfg.Instance != "i-target" {
+		t.Fatalf("valid override of empty environment selector: %q, %v", cfg.Instance, err)
+	}
+	if err := flags.Set("instance", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(flags); err == nil || !strings.Contains(err.Error(), "--instance") {
+		t.Fatalf("expected empty instance flag error, got %v", err)
+	}
+}
+
 func TestAzureTarget(t *testing.T) {
 	c := newCommand()
 	c.SetArgs([]string{"preempt", "--hoster", "azure", "--ip", "fd42::50",
