@@ -1,0 +1,60 @@
+package cmd
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestConfigPrecedence(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "cfi.yaml")
+	err := os.WriteFile(file, []byte("ip: 10.1.1.1\ntable: [rtb-file]\nquiet: true\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CFI_CONFIG", file)
+	t.Setenv("CFI_IP", "10.1.1.2")
+	t.Setenv("CFI_TABLE", "rtb-a,rtb-b")
+	t.Setenv("CFI_DRY_RUN", "true")
+	flags := newCommand().PersistentFlags()
+	if err := flags.Parse([]string{"--ip", "10.1.1.3", "--quiet=false"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfig(flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IP != "10.1.1.3" || cfg.Quiet || !cfg.DryRun ||
+		!slices.Equal(cfg.Tables, []string{"rtb-a", "rtb-b"}) {
+		t.Errorf("unexpected config %+v", cfg)
+	}
+}
+
+func TestCommandRejectsInvalidInput(t *testing.T) {
+	for _, args := range [][]string{
+		{"--ip", "2001:db8::1", "preempt"},
+		{"preempt", "--ip", "10.0.0.1/24"},
+		{"status", "extra"},
+		{"--config", filepath.Join(t.TempDir(), "absent.yaml"), "destroy"},
+	} {
+		c := newCommand()
+		c.SetArgs(args)
+		if err := c.ExecuteContext(t.Context()); err == nil {
+			t.Errorf("accepted %q", args)
+		}
+	}
+}
+
+func TestHelpDoesNotNeedMetadata(t *testing.T) {
+	c := newCommand()
+	c.SetArgs([]string{"preempt", "--help"})
+	var out bytes.Buffer
+	c.SetOut(&out)
+	if err := c.ExecuteContext(t.Context()); err != nil ||
+		!strings.Contains(out.String(), "--dry-run") {
+		t.Fatalf("help: %v, %s", err, out.String())
+	}
+}

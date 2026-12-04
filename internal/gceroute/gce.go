@@ -1,0 +1,124 @@
+// Package gceroute manages named Compute Engine static routes.
+package gceroute
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"path"
+	"strings"
+
+	"cloud.google.com/go/compute/metadata"
+	compute "google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
+
+	"github.com/bpineau/cloud-floating-ip/internal/route"
+)
+
+func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
+	// Explicit targets work off-cloud without querying the metadata service.
+	for _, field := range []struct {
+		value *string
+		flag  string
+		read  func(context.Context) (string, error)
+	}{
+		{&o.Project, "project", metadata.ProjectIDWithContext},
+		{&o.Zone, "zone", metadata.ZoneWithContext},
+		{&o.Instance, "instance", metadata.InstanceNameWithContext},
+	} {
+		if *field.value == "" {
+			v, err := field.read(ctx)
+			if err != nil {
+				return route.Plan{}, fmt.Errorf("set --%s: %w", field.flag, err)
+			}
+			*field.value = v
+		}
+	}
+	svc, err := compute.NewService(ctx, option.WithScopes(compute.ComputeScope))
+	if err != nil {
+		return route.Plan{}, err
+	}
+	return plan(ctx, svc, o, op)
+}
+
+func plan(
+	ctx context.Context, svc *compute.Service, o route.Options, op route.Operation,
+) (route.Plan, error) {
+	inst, err := svc.Instances.Get(o.Project, o.Zone, o.Instance).Context(ctx).Do()
+	if err != nil {
+		return route.Plan{}, fmt.Errorf("get instance %s: %w", o.Instance, err)
+	}
+	var nics []route.NIC
+	for _, n := range inst.NetworkInterfaces {
+		nics = append(nics, route.NIC{
+			Name: n.Name, Subnet: path.Base(n.Subnetwork), IP: n.NetworkIP,
+			Network: n.Network, CanForward: inst.CanIpForward,
+		})
+	}
+	nic, err := o.Select(nics)
+	if err != nil {
+		return route.Plan{}, err
+	}
+	parts := strings.Split(resourcePath(nic.Network), "/")
+	if len(parts) != 5 || parts[0] != "projects" || parts[1] == "" ||
+		parts[2] != "global" || parts[3] != "networks" || parts[4] == "" {
+		return route.Plan{}, fmt.Errorf("invalid network %q on %s", nic.Network, nic.Name)
+	}
+	if op == route.Preempt {
+		if inst.Status != "RUNNING" {
+			return route.Plan{}, fmt.Errorf("instance %s must be running (state %q)",
+				o.Instance, inst.Status)
+		}
+		if !nic.CanForward {
+			return route.Plan{}, fmt.Errorf("enable canIpForward on %s", o.Instance)
+		}
+	}
+
+	// Routes belong to the network's project, including in a Shared VPC.
+	r := staticRoute{svc: svc, project: parts[1], body: &compute.Route{
+		Name:    "cloud-floating-ip-rule-for-" + strings.ReplaceAll(o.IP, ".", "-"),
+		Network: nic.Network, DestRange: o.IP + "/32", NextHopIp: nic.IP, Priority: 1000,
+	}}
+	old, err := svc.Routes.Get(r.project, r.body.Name).Context(ctx).Do()
+	var apiErr *googleapi.Error
+	switch {
+	case errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound:
+		old = nil
+	case err != nil:
+		return route.Plan{}, fmt.Errorf("get route %s: %w", r.body.Name, err)
+	}
+
+	p := route.Plan{}
+	if old != nil {
+		if err := r.checkExisting(old); err != nil {
+			return route.Plan{}, err
+		}
+		p.Primary = nic.IP != "" && old.NextHopIp == nic.IP
+		if old.NextHopInstance != "" {
+			// A legacy instance-name next hop delivers to nic0.
+			p.Primary = nic.Name == "nic0" && inst.SelfLink != "" &&
+				resourcePath(old.NextHopInstance) == resourcePath(inst.SelfLink)
+		}
+		r.body.Priority = old.Priority
+		r.body.ForceSendFields = []string{"Priority"} // Zero is a valid priority.
+		r.body.Description = old.Description
+	}
+	label := fmt.Sprintf("%s (%s) in %s", r.body.Name, r.body.DestRange, nic.Network)
+	if old != nil && (op == route.Destroy || op == route.Preempt && !p.Primary) {
+		p.Add("delete "+label, r.remove)
+	}
+	if op == route.Preempt && !p.Primary {
+		p.Add("create "+label+" via "+nic.IP, r.insert)
+	}
+	return p, nil
+}
+
+// The API accepts both full URLs and project-relative resource paths.
+func resourcePath(link string) string {
+	if _, tail, ok := strings.Cut(link, "/projects/"); ok {
+		return "projects/" + tail
+	}
+	return link
+}

@@ -1,18 +1,15 @@
+version: 2
+
 builds:
-  -
-    ldflags: -s -w -X github.com/bpineau/cloud-floating-ip/cmd.version={{.Version}}
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - darwin
-      - linux
-    goarch:
-      - amd64
+  - env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X github.com/bpineau/cloud-floating-ip/cmd.version={{.Version}}
+
+archives:
+  - formats: [binary]
 
 release:
-  # don't autopublish
   draft: true
-
-archive:
-  format: binary
-

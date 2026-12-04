@@ -1,153 +1,137 @@
-[![Build Status](https://travis-ci.org/bpineau/cloud-floating-ip.svg?branch=master)](https://travis-ci.org/bpineau/cloud-floating-ip)
-[![Go Report Card](https://goreportcard.com/badge/github.com/bpineau/cloud-floating-ip)](https://goreportcard.com/report/github.com/bpineau/cloud-floating-ip)
-
 # cloud-floating-ip
 
-Implement a floating/virtual IP by configuring cloud provider's routes.
+Move a private IPv4 address between EC2 or Compute Engine instances by changing the next hop of a
+`/32` route. Clients keep using the same address when the active instance changes.
 
-Choose an arbitrary private IP address, and `cloud-floating-ip` will
-configure route for that IP to the AWS or GCP instance of your choice.
+## Prepare the instances
 
-## Instances preparation
+Reserve an unused address for the service. On AWS choose a private address outside every CIDR of
+the VPC and disable source/destination checking on each candidate ENI. On Google Cloud choose an
+address outside all subnet ranges and enable IP forwarding (`canIpForward`) on each candidate VM.
+Allow the service traffic through the applicable firewalls.
+[AWS overlay IPs][aws-overlay] · [Google Cloud floating IP patterns][gcp-patterns]
 
-To choose a virtual IP: this address must be available, and not used
-elsewhere in the VPC; it doesn't have to be part of an existing subnet range.
+Before a takeover, the CLI checks that the target is running and its interface permits forwarding.
+Configure the address on every candidate so its operating system accepts packets for the service.
+For example, on Linux, run the following and persist the address in the host network configuration.
 
-All EC2/GCE instances that may become "primary" (carry the floating IP)
-at some point should be allowed by the cloud provider to route traffic:
-`SourceDestCheck` (EC2) or `canIpForward` (GCE) must be enabled.
-
-Those instances should be able to accept traffic to the floating IP.
-To that effect, we can assign the virtual IP address to a loopback or
-a dummy interface on all instances:
-
-```bash
-# we can do that on all instances
-ip link add dummy0 type dummy
-ip address add 10.200.0.50/32 dev dummy0
-ip link set dev dummy0 up
+```sh
+sudo ip address replace 10.200.0.50/32 dev lo
 ```
 
-This can be persisted in network configurations (eg. in /etc/network/interfaces
-or /etc/sysconfig/network-scripts/).
+## Use
 
-## Usage
+Build from a checkout with `make build`, or install it on your Go binary path with `make install`.
+On a candidate instance the CLI discovers its provider and target from metadata.
 
-To route the floating IP to the current instance:
-```bash
-# see what would change
+```sh
+cloud-floating-ip -i 10.200.0.50 status
 cloud-floating-ip -i 10.200.0.50 preempt --dry-run
-
-# apply the changes
 cloud-floating-ip -i 10.200.0.50 preempt
 ```
 
-The IP can be preempted by other instances in the VPC, by using the same
-`preempt` command.
+`status` is the default command. It prints `primary` if every selected route points to the chosen
+interface, and `standby` otherwise. Both outcomes exit successfully. Discovery and API errors exit
+nonzero. Status reports control-plane configuration. Application health and packet delivery need a
+separate check from a client.
 
-To verify the status ("primary" or "standby") of any instance:
-```bash
-cloud-floating-ip -i 10.200.0.50 status
+To select a remote target, specify the provider and instance location. On a multihomed instance,
+select one interface with `--interface`, `--subnet` or `--target-ip` (its primary private IPv4).
+
+```sh
+cloud-floating-ip -o aws -r eu-west-1 -t i-0123456789abcdef0 -i 10.200.0.50 \
+  --interface eni-0123456789abcdef0 --table rtb-0123456789abcdef0 preempt --dry-run
+
+cloud-floating-ip -o gce -p example-project -z europe-west1-b -t service-b \
+  -i 10.200.0.50 --interface nic1 preempt --dry-run
 ```
 
-When `cloud-floating-ip` runs on the target instance, most settings (region,
-instance id, cloud provider, ...) can be guessed from the instance metadata.
-To act on a remote instance, we must be more explicit (or use a configuration file). Eg:
+On a multihomed VM, configure guest routing so replies from the floating IP leave through the
+selected interface. On GCE the guest default route normally uses `nic0`. Verify the return path
+with `ip route get CLIENT_IP from 10.200.0.50`. [Routing for additional interfaces][gcp-guest]
 
-```bash
-cloud-floating-ip -o aws -i 10.200.0.50 -t i-0e3f4ac17545ce580 -r eu-west-1 status
-cloud-floating-ip -o aws -i 10.200.0.50 -t i-0e3f4ac17545ce580 -r eu-west-1 preempt
+`destroy` removes the service route even when another instance is primary. Preview its scope
+with `destroy --dry-run`. Use a single writer per floating IP, for example a fenced cluster
+manager. The cloud APIs provide no transaction across a handover. After an interruption or a
+partial failure, rerun the command with the intended target to reconcile the observed routes.
 
-cloud-floating-ip -o gce -i 10.200.0.50 -p my-gcp-project \
-  -t my-gce-instance -z europe-west1-b status
+### AWS
 
-````
+The CLI reads all pages of subnet route tables in the selected ENI's VPC, including the main
+table. Use repeatable `--table` to select the client subnets' route tables or `--ignore-main-table`
+to skip the main table. Gateway-associated tables are excluded. All requested tables must match.
 
-To store the configuration (and save repetitive `-i ...` arguments):
-```bash
-cat<<EOF > /etc/cloud-floating-ip.yaml
+A missing static route is created. A route to another ENI or a blackholed ENI is replaced in place.
+An active route to the selected ENI needs no write. Updates apply one table at a time. Individual
+routes have no ownership tag, so reserve the `/32` in those tables for this tool. An existing static
+route for that destination with a different target type is reported as a conflict. Propagated routes
+are left in place. [CreateRoute][aws-create] · [ReplaceRoute][aws-replace]
+
+Use the AWS SDK credential chain, such as an instance role, `AWS_PROFILE` or standard AWS
+environment variables. The old `--aws-access-key-id` and `--aws-secret-key` flags never configured
+the SDK and have been removed. Explicit local instance discovery uses IMDSv2.
+[AWS SDK configuration][aws-auth]
+
+Read access requires `ec2:DescribeInstances` and `ec2:DescribeRouteTables`. For changes grant
+`ec2:CreateRoute`, `ec2:ReplaceRoute` and `ec2:DeleteRoute` as needed.
+
+### Google Cloud
+
+The route lives in the network's project (the host project for Shared VPC). Its next hop is the
+selected NIC's primary IPv4 address. The CLI recognizes existing instance-name routes targeting
+`nic0` and keeps the original route name, for example `cloud-floating-ip-rule-for-10-200-0-50`.
+Reserve one such name per IP per project. A matching name on a different network is a conflict.
+[Next hops on multi-NIC VMs][gcp-nics] · [Static routes][gcp-static]
+
+Compute Engine static routes are immutable. To change the next hop, the CLI deletes the existing
+route, waits for a successful global operation, inserts its replacement and waits again. Traffic
+can be interrupted during this interval. If insertion fails, rerunning `preempt` recreates the
+missing route. Keep the destination free of competing routes. [Routes API][gcp-routes]
+
+Use Application Default Credentials, for example an attached service account or local ADC.
+Grant `compute.instances.get` in the instance project and `compute.routes.get` in the network
+project for discovery. Mutations need `compute.routes.create`, `compute.networks.updatePolicy`,
+`compute.routes.delete` and `compute.globalOperations.get` in the network project.
+[Insert permissions][gcp-insert] · [Delete permissions][gcp-delete] · [Operation wait][gcp-wait]
+
+## Configuration
+
+Options are read from flags, then `CFI_` environment variables, then `/etc/cloud-floating-ip.yaml`
+in descending precedence. Map hyphens to underscores in environment variables, for example
+`CFI_TARGET_IP`. Set `--config` or `CFI_CONFIG` to select another file. This example selects
+one AWS route table.
+
+```yaml
 ip: 10.200.0.50
-quiet: true
-EOF
+hoster: aws
+table:
+  - rtb-0123456789abcdef0
+timeout: 3m
 ```
 
-## Multihomed instances
+`--dry-run` performs discovery and prints each planned change with no cloud writes. It requires
+read credentials. `--quiet` suppresses change descriptions. See `cloud-floating-ip --help` for
+all flags.
 
-When the instance has only one interface attached to the VPC, `cloud-floating-ip`
-will find and use this interface automatically.
+## Development
 
-If the instance has more than one external interfaces (and/or networks), we need
-one of the following options to choose the target interface we'll route traffic to:
+Use the Go version in `go.mod`. Install golangci-lint with `make tools` and put the Go binary
+directory on your PATH. Run `make fmt` to format. Both CI and `make check` verify formatting and
+module consistency, run vet, race-enabled tests and lint, build a static binary and run govulncheck.
+Go lines are limited to 100 columns with tabs counted as eight. The cloud tests use local HTTP
+fixtures and run without cloud accounts.
 
-Provide either:
-* --interface : the target interface name (ie. eni-xxxx on AWS, nicX on GCE)
-* --subnet : the target network interface's subnet name
-* --target-ip : the target network interface's private IP
-
-## Options
-
-The `ip` argument is mandatory. Other settings can be collected from instance's
-metadata when running `cloud-floating-ip` from an AWS or GCE instance.
-
-Those settings can be stored in the `/etc/cloud-floating-ip.yaml`
-configuration file. You can also pass them through environments (upper
-case, prefixed by `CFI_`).
-
-
-```
-Usage:
-  cloud-floating-ip [flags]
-  cloud-floating-ip [command]
-
-Available Commands:
-  destroy     Delete the routes managed by cloud-floating-ip
-  help        Help about any command
-  preempt     Preempt an IP address and route it to the instance
-  status      Display the status of the instance (owner or standby)
-
-Flags:
-  -c, --config string              config file (default is /etc/cloud-floating-ip.yaml)
-  -i, --ip string                  IP address
-  -d, --dry-run                    dry-run mode
-  -q, --quiet                      quiet mode
-  -h, --help                       help for cloud-floating-ip
-  -o, --hoster string              hosting provider (aws or gce)
-  -t, --instance string            instance name
-  -f, --interface string           network interface ID
-  -s, --subnet string              subnet ID
-  -g, --target-ip string           target private IP
-  -m, --ignore-main-table          (AWS) ignore routes in main table
-  -a, --aws-access-key-id string   (AWS) access key Id
-  -k, --aws-secret-key string      (AWS) secret key
-  -r, --region string              (AWS) region name
-  -b, --table strings              (AWS) only consider this route table (may be specified several times)
-  -p, --project string             (GCP) project id
-  -z, --zone string                (GCP) zone name
-```
-
-## Required privileges
-
-On EC2, the account running `cloud-floating-ip` must have the following rights:
-```
-ec2:DescribeInstances
-ec2:DescribeRouteTables
-ec2:CreateRoute
-ec2:ReplaceRoute
-ec2:DeleteRoute
-```
-
-On GCE:
-```
-compute.instances.get
-compute.routes.get
-compute.routes.create
-compute.routes.delete
-container.operations.get
-container.operations.list
-```
-
-## Limitations
-
-* On GCE, `cloud-floating-ip` won't delete already created, pre-existing routes with a distinct custom name
-* IPv4 only, for now
-
+[aws-auth]: https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html
+[aws-create]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateRoute.html
+[aws-replace]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRoute.html
+[aws-overlay]:
+  https://docs.aws.amazon.com/sap/latest/sap-hana/sap-oip-sap-on-aws-high-availability-setup.html
+[gcp-patterns]:
+  https://cloud.google.com/architecture/patterns-for-floating-ip-addresses-in-compute-engine
+[gcp-guest]: https://cloud.google.com/vpc/docs/configure-routing-additional-interface
+[gcp-nics]: https://cloud.google.com/vpc/docs/multiple-interfaces-concepts
+[gcp-static]: https://cloud.google.com/vpc/docs/static-routes
+[gcp-routes]: https://cloud.google.com/compute/docs/reference/rest/v1/routes
+[gcp-insert]: https://cloud.google.com/compute/docs/reference/rest/v1/routes/insert
+[gcp-delete]: https://cloud.google.com/compute/docs/reference/rest/v1/routes/delete
+[gcp-wait]: https://cloud.google.com/compute/docs/reference/rest/v1/globalOperations/wait

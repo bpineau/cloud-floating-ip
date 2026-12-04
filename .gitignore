@@ -1,8 +1,2 @@
-*.o
-*.a
-*.so
-*.swp
-*.swo
-/vendor/
-dist/*
-cloud-floating-ip
+/cloud-floating-ip
+/dist/
