@@ -1,9 +1,9 @@
 # cloud-floating-ip
 
-Give clients one private IPv4 address to reach a service as it moves between EC2 instances or
-Google Compute Engine VMs. Run `preempt` on the instance that should receive traffic. The CLI
-points a host route (`/32`) at that instance's network interface. You or your cluster manager
-decide when to switch.
+Give clients a stable IPv4 or IPv6 address to reach a service as it moves between EC2 instances
+or Google Compute Engine VMs. Run `preempt` on the instance that should receive traffic. The CLI
+points a host route (`/32` for IPv4, `/128` for IPv6) at that instance's network interface.
+For a dual-stack service, run the command once per address. The two routes move independently.
 
 ## Install
 
@@ -12,38 +12,42 @@ filenames use `linux` or `darwin` (macOS), and `amd64` or `arm64`. Each release 
 available for that version. Verify the download against the accompanying SHA-256 checksum file,
 then install it under the name `cloud-floating-ip` in a directory on your `PATH`.
 
-To build the version in this checkout, use the Go version in `go.mod` and run `make install`.
+IPv6 support was added after v0.1.0. To build this checkout, use the Go version in `go.mod`
+and run `make install`.
 For a binary in the current directory, run `make build` and invoke `./cloud-floating-ip`.
 
 ## Prepare the network and instances
 
-Choose an unused private IPv4 address for the service and reserve it for this purpose.
+Choose an unused service address, such as a private IPv4 or unique local IPv6 address, and
+reserve it for this purpose. Each candidate interface needs an address of the same family.
 
 - **On AWS,** choose an address outside all CIDR blocks assigned to the VPC. Disable
   source/destination checks on each network interface that might receive traffic for the address.
-  Identify the route tables used by your clients' subnets. [AWS overlay IP routing][aws-overlay]
-- **On Google Cloud,** choose an address outside all subnet ranges and enable IP forwarding
-  (`canIpForward`) on each candidate VM. [Google Cloud floating IP patterns][gcp-patterns]
+  Identify the route tables used by your clients' subnets. AWS reserves `fd00:ec2::/32` for its
+  own services. [AWS subnet route tables][aws-tables] and [overlay IP routing][aws-overlay]
+- **On Google Cloud,** choose an address outside the subnet ranges visible to the VPC and enable
+  IP forwarding (`canIpForward`) on each candidate VM. [Google Cloud route interactions][gcp-order]
 
 Configure the address on every candidate so the operating system accepts packets for it. On Linux,
-the following command adds it to the loopback interface. Make the setting persistent in the host's
-network configuration, allow service traffic through the firewalls, and ensure the service listens
-on the floating address or on all addresses.
+use the command for your address family to add it to the loopback interface. Make the address
+persistent in the host's network configuration, allow service traffic through the firewalls, and
+ensure the service listens on the floating address or on all addresses.
 
 ```sh
 sudo ip address replace 10.200.0.50/32 dev lo
+sudo ip -6 address replace fd42:1234:5678::50/128 dev lo
 ```
 
 ## Move the address
 
 Run these commands on the instance that should take over. The CLI uses instance metadata to
 identify the provider and instance. It selects the interface automatically if exactly one
-interface has a primary IPv4 address.
+supports the floating address's IP version.
 
 ```sh
-cloud-floating-ip -i 10.200.0.50 preempt --dry-run
-cloud-floating-ip -i 10.200.0.50 preempt
-cloud-floating-ip -i 10.200.0.50 status
+cloud-floating-ip -i fd42:1234:5678::50 preempt --dry-run
+cloud-floating-ip -i fd42:1234:5678::50 preempt
+cloud-floating-ip -i fd42:1234:5678::50 status
 ```
 
 The dry run requires read access to the cloud APIs and prints the changes it would make. If the plan
@@ -61,9 +65,10 @@ service at the floating address **from a client** to verify that traffic reaches
 
 ### Target a remote instance or a specific interface
 
-Specify the provider and instance location when running remotely. If several interfaces have
-IPv4 addresses, select one with `--interface`, `--subnet`, or `--target-ip`. The last option takes
-the interface's own primary IPv4 address. Use `--ip` for the floating address.
+Specify the provider and instance location when running remotely. If several interfaces support
+the floating address's IP version, select one with `--interface`, `--subnet`, or `--target-ip`.
+Use the interface's primary internal IPv4 address or one of its assigned IPv6 addresses for
+`--target-ip`. Either can identify a dual-stack interface. Use `--ip` for the floating address.
 
 ```sh
 cloud-floating-ip -o aws -r eu-west-1 -t i-0123456789abcdef0 -i 10.200.0.50 \
@@ -88,9 +93,9 @@ VPC, including the main table. Repeat `--table` to limit changes to specific tab
 table falls outside this scope, the command fails before changing any routes.
 
 EC2 creates missing routes and replaces existing routes in place, one table at a time. Individual
-routes have no ownership tags. The CLI treats a static route for the same `/32` to any elastic
-network interface (ENI) as its own, including a route in the `blackhole` state. A static route
-to another type of target causes a conflict. The CLI skips propagated routes.
+routes have no ownership tags. The CLI treats a static host route for the floating address to any
+elastic network interface (ENI) as its own, including a route in the `blackhole` state.
+A static route to another type of target causes a conflict. The CLI skips propagated routes.
 [CreateRoute][aws-create] and [ReplaceRoute][aws-replace]
 
 Use an instance role, a named profile (`AWS_PROFILE`), or another credential source supported
@@ -99,13 +104,22 @@ from your configuration. The CLI uses IMDSv2 for instance discovery. Grant `ec2:
 and `ec2:DescribeRouteTables` for discovery, plus `ec2:CreateRoute`, `ec2:ReplaceRoute`, or
 `ec2:DeleteRoute` for the changes you intend to make. [AWS SDK credentials][aws-auth]
 
+On an IPv6-only host, set `AWS_USE_DUALSTACK_ENDPOINT=true` to reach the EC2 API over IPv6.
+To use IPv6 for instance discovery and role credentials, enable the instance's IPv6 metadata
+endpoint and set `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6`.
+[SDK endpoint settings][aws-endpoints] and [IMDS settings][aws-imds]
+
 ### Google Cloud
 
 The CLI creates the route in the project that owns the network (the host project for a Shared VPC).
-The next hop is the selected interface's primary IPv4 address. Routes are named after the floating
-address, for example `cloud-floating-ip-rule-for-10-200-0-50`. Reserve that name in the network
-project. The CLI also recognizes routes created by earlier versions that use the instance name as
-the next hop for `nic0`. [Static routes][gcp-static] and [VMs with multiple interfaces][gcp-nics]
+For IPv4, the next hop is the interface's primary internal IPv4 address. For IPv6, the CLI uses
+the address Compute Engine reports for the interface's internal or external `/96`. An existing
+route to any address in that same range already points to the interface. [Static routes][gcp-static]
+
+Route names start with `cloud-floating-ip-rule-for-`. The suffix is the IPv4 address with hyphens
+in place of dots (for example, `10-200-0-50`) or the IPv6 address as 32 lowercase hex digits.
+Reserve that name in the network project. The CLI also recognizes older IPv4 routes that use
+the instance name as the next hop for `nic0`. [VMs with multiple interfaces][gcp-nics]
 
 Compute Engine requires deleting and recreating a static route to change its next hop. The CLI
 waits for the deletion to finish before creating the replacement. **Traffic can be interrupted
@@ -118,6 +132,9 @@ In the network project, creating a route also requires `compute.routes.create` a
 `compute.networks.updatePolicy`, deleting one requires `compute.routes.delete`, and waiting for
 either operation requires `compute.globalOperations.get`.
 [Create a route][gcp-insert], [delete a route][gcp-delete], and [wait for an operation][gcp-wait]
+
+On an IPv6-only VM, set `GCE_METADATA_HOST=metadata.google.internal` so instance discovery and
+service account credentials use the metadata server's DNS name. [Metadata endpoints][gcp-metadata]
 
 ## Configuration
 
@@ -152,10 +169,13 @@ A tag such as `v1.2.3-rc.1` publishes a prerelease.
 [aws-auth]: https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html
 [aws-create]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateRoute.html
 [aws-replace]: https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ReplaceRoute.html
+[aws-tables]: https://docs.aws.amazon.com/vpc/latest/userguide/subnet-route-tables.html
+[aws-endpoints]: https://docs.aws.amazon.com/sdkref/latest/guide/feature-endpoints.html
+[aws-imds]: https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html
 [aws-overlay]:
   https://docs.aws.amazon.com/sap/latest/sap-hana/sap-oip-sap-on-aws-high-availability-setup.html
-[gcp-patterns]:
-  https://cloud.google.com/architecture/patterns-for-floating-ip-addresses-in-compute-engine
+[gcp-order]: https://cloud.google.com/vpc/docs/routes#subnet-static-interactions
+[gcp-metadata]: https://cloud.google.com/compute/docs/metadata/overview#metadata_server_endpoints
 [gcp-guest]: https://cloud.google.com/vpc/docs/configure-routing-additional-interface
 [gcp-nics]: https://cloud.google.com/vpc/docs/multiple-interfaces-concepts
 [gcp-static]: https://cloud.google.com/vpc/docs/static-routes

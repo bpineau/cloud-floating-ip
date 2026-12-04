@@ -3,6 +3,7 @@ package ec2route
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -12,15 +13,21 @@ import (
 )
 
 type tableRoute struct {
-	client        *ec2.Client
-	id, cidr, eni string
+	client *ec2.Client
+	id     string
+	cidr   netip.Prefix
+	eni    string
 }
 
 func (r tableRoute) reconcile(p *route.Plan, routes []types.Route, op route.Operation) error {
 	var existing *types.Route
 	for i := range routes {
 		entry := &routes[i]
-		if aws.ToString(entry.DestinationCidrBlock) != r.cidr {
+		dest := entry.DestinationCidrBlock
+		if r.cidr.Addr().Is6() {
+			dest = entry.DestinationIpv6CidrBlock
+		}
+		if p, err := netip.ParsePrefix(aws.ToString(dest)); err != nil || p != r.cidr {
 			continue
 		}
 		if entry.Origin == types.RouteOriginEnableVgwRoutePropagation ||
@@ -49,23 +56,37 @@ func (r tableRoute) reconcile(p *route.Plan, routes []types.Route, op route.Oper
 	return nil
 }
 
+// EC2 requires exactly one of the two destination fields on each route request.
+func (r tableRoute) destinations() (ipv4, ipv6 *string) {
+	cidr := r.cidr.String()
+	if r.cidr.Addr().Is6() {
+		return nil, &cidr
+	}
+	return &cidr, nil
+}
+
 func (r tableRoute) create(ctx context.Context) error {
+	v4, v6 := r.destinations()
 	_, err := r.client.CreateRoute(ctx, &ec2.CreateRouteInput{
-		RouteTableId: &r.id, DestinationCidrBlock: &r.cidr, NetworkInterfaceId: &r.eni,
+		RouteTableId: &r.id, NetworkInterfaceId: &r.eni,
+		DestinationCidrBlock: v4, DestinationIpv6CidrBlock: v6,
 	})
 	return err
 }
 
 func (r tableRoute) replace(ctx context.Context) error {
+	v4, v6 := r.destinations()
 	_, err := r.client.ReplaceRoute(ctx, &ec2.ReplaceRouteInput{
-		RouteTableId: &r.id, DestinationCidrBlock: &r.cidr, NetworkInterfaceId: &r.eni,
+		RouteTableId: &r.id, NetworkInterfaceId: &r.eni,
+		DestinationCidrBlock: v4, DestinationIpv6CidrBlock: v6,
 	})
 	return err
 }
 
 func (r tableRoute) remove(ctx context.Context) error {
+	v4, v6 := r.destinations()
 	_, err := r.client.DeleteRoute(ctx, &ec2.DeleteRouteInput{
-		RouteTableId: &r.id, DestinationCidrBlock: &r.cidr,
+		RouteTableId: &r.id, DestinationCidrBlock: v4, DestinationIpv6CidrBlock: v6,
 	})
 	return err
 }

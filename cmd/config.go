@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
@@ -41,7 +42,16 @@ func readConfig(flags *pflag.FlagSet) (settings, error) {
 	}
 
 	var cfg settings
-	if err := v.UnmarshalExact(&cfg); err != nil {
+	// An empty YAML object would otherwise decode to an absent interface selector.
+	if _, ok := v.Get("target-ip").(string); !ok {
+		return settings{}, errors.New("--target-ip requires an IPv4 or IPv6 address")
+	}
+	decode := mapstructure.ComposeDecodeHookFunc(
+		mapstructure.TextUnmarshallerHookFunc(),
+		mapstructure.StringToTimeDurationHookFunc(),
+		mapstructure.StringToSliceHookFunc(","),
+	)
+	if err := v.UnmarshalExact(&cfg, viper.DecodeHook(decode)); err != nil {
 		return settings{}, fmt.Errorf("invalid configuration: %w", err)
 	}
 	if cfg.Timeout <= 0 {

@@ -37,6 +37,7 @@ func TestStatusAndDryRunOnEC2(t *testing.T) {
 <instanceState><name>running</name></instanceState>
 <networkInterfaceSet><item><networkInterfaceId>eni-a</networkInterfaceId><vpcId>vpc-a</vpcId>
 <privateIpAddress>10.1.0.2</privateIpAddress>
+<ipv6AddressesSet><item><ipv6Address>fd12::2</ipv6Address></item></ipv6AddressesSet>
 <status>in-use</status><sourceDestCheck>false</sourceDestCheck></item></networkInterfaceSet>
 </item></instancesSet></item></reservationSet></DescribeInstancesResponse>`)
 			case "DescribeRouteTables":
@@ -73,6 +74,8 @@ func TestStatusAndDryRunOnEC2(t *testing.T) {
 		{[]string{"status", "-i", "10.0.0.2"}, "standby\n"},
 		{[]string{"preempt", "-di", "10.0.0.2"}, "create 10.0.0.2/32 in rtb-a via eni-a"},
 		{[]string{"destroy", "-qdi", "10.0.0.1"}, ""},
+		{[]string{"preempt", "-di", "fd42:0:0:0:0:0:0:50", "--target-ip", "fd12::2"},
+			"create fd42::50/128 in rtb-a via eni-a"},
 	} {
 		c := newCommand()
 		c.SetArgs(append([]string{"--config", configFile}, tc.args...))

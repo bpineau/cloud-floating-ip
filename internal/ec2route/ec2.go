@@ -1,10 +1,11 @@
-// Package ec2route manages IPv4 host routes in EC2 subnet route tables.
+// Package ec2route manages host routes in EC2 subnet route tables.
 package ec2route
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -17,8 +18,10 @@ import (
 )
 
 // identity reads the local instance identity document using IMDSv2.
-func identity(ctx context.Context) (imds.InstanceIdentityDocument, error) {
-	client := imds.New(imds.Options{EnableFallback: aws.FalseTernary})
+func identity(ctx context.Context, cfg aws.Config) (imds.InstanceIdentityDocument, error) {
+	client := imds.NewFromConfig(cfg, func(opts *imds.Options) {
+		opts.EnableFallback = aws.FalseTernary
+	})
 	id, err := client.GetInstanceIdentityDocument(ctx, nil)
 	if err != nil {
 		return imds.InstanceIdentityDocument{}, err
@@ -31,12 +34,15 @@ func identity(ctx context.Context) (imds.InstanceIdentityDocument, error) {
 }
 
 func Plan(ctx context.Context, o route.Options, op route.Operation) (route.Plan, error) {
+	if netip.MustParsePrefix("fd00:ec2::/32").Contains(o.IP) {
+		return route.Plan{}, errors.New("AWS reserves fd00:ec2::/32 for its own services")
+	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(o.Region))
 	if err != nil {
 		return route.Plan{}, err
 	}
 	if cfg.Region == "" || o.Instance == "" || o.Provider == "" {
-		id, err := identity(ctx)
+		id, err := identity(ctx, cfg)
 		if err != nil {
 			return route.Plan{}, fmt.Errorf("EC2 discovery failed: %w "+
 				"(outside EC2, set --hoster aws, --region, and --instance)", err)
@@ -82,7 +88,7 @@ func plan(
 				continue
 			}
 			selected[id] = true
-			r := tableRoute{client, id, o.IP + "/32", nic.Name}
+			r := tableRoute{client, id, o.Destination(), nic.Name}
 			if err := r.reconcile(&p, table.Routes, op); err != nil {
 				return route.Plan{}, err
 			}
@@ -142,13 +148,20 @@ func target(
 			n.NetworkInterfaceId == nil || n.VpcId == nil {
 			continue
 		}
-		nics = append(nics, route.NIC{
+		nic := route.NIC{
 			Name:       aws.ToString(n.NetworkInterfaceId),
 			Network:    aws.ToString(n.VpcId),
 			Subnet:     aws.ToString(n.SubnetId),
-			IP:         aws.ToString(n.PrivateIpAddress),
 			CanForward: n.SourceDestCheck != nil && !*n.SourceDestCheck,
-		})
+		}
+		nic.AddRange(aws.ToString(n.PrivateIpAddress) + "/32")
+		for _, addr := range n.Ipv6Addresses {
+			nic.AddRange(aws.ToString(addr.Ipv6Address) + "/128")
+		}
+		for _, p := range n.Ipv6Prefixes {
+			nic.AddRange(aws.ToString(p.Ipv6Prefix))
+		}
+		nics = append(nics, nic)
 	}
 	return o.Select(nics)
 }

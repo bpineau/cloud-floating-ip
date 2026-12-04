@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestPreemptOnSecondaryNIC(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg := route.Options{Project: "service", Instance: "vm", Zone: "z",
-				Interface: "nic1", IP: "10.200.0.50"}
+				Interface: "nic1", IP: netip.MustParseAddr("10.200.0.50")}
 			p, err := plan(ctx, svc, cfg, route.Preempt)
 			if err == nil {
 				err = p.Apply(ctx, io.Discard, false)
@@ -157,12 +158,116 @@ func TestLegacyInstanceRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := route.Options{Project: "host", Zone: "z", Instance: "vm", IP: "10.200.0.50"}
+	cfg := route.Options{Project: "host", Zone: "z", Instance: "vm",
+		IP: netip.MustParseAddr("10.200.0.50")}
 	p, err := plan(ctx, svc, cfg, route.Preempt)
 	if err != nil || !p.Primary {
 		t.Fatalf("legacy primary=%v, error=%v", p.Primary, err)
 	}
 	if err := p.Apply(ctx, io.Discard, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIPv6Handover(t *testing.T) {
+	const (
+		destination = "fd42::50/128"
+		routeName   = "cloud-floating-ip-rule-for-fd420000000000000000000000000050"
+		internal    = "fd20:1::"
+		external    = "2001:db8:2::"
+	)
+	var current *compute.Route
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /projects/service/zones/z/instances/vm":
+			_, _ = fmt.Fprintf(w, `{"status":"RUNNING","canIpForward":true,
+"networkInterfaces":[{"name":"nic0","networkIP":"10.1.0.2","network":%[1]q,"ipv6Address":%[2]q},
+{"name":"nic1","network":%[1]q,"ipv6AccessConfigs":[{"externalIpv6":%[3]q}]}]}`,
+				network, internal, external)
+		case "GET " + routes + "/" + routeName:
+			if current == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(current)
+		case "POST " + routes:
+			if current != nil {
+				t.Error("inserted before deleting the old route")
+			}
+			if err := json.NewDecoder(r.Body).Decode(&current); err != nil {
+				t.Error(err)
+				return
+			}
+			if current.Name != routeName || current.DestRange != destination ||
+				current.Network != network {
+				t.Errorf("incorrect IPv6 route %+v", current)
+			}
+			switch current.NextHopIp {
+			case internal:
+				// Any next hop within this interface's /96 reaches the same VM.
+				current.NextHopIp = "fd20:1:0:0:0:0:0:CAFE"
+			case external:
+			default:
+				t.Errorf("unexpected IPv6 next hop %q", current.NextHopIp)
+			}
+			current.DestRange = "fd42:0:0:0:0:0:0:50/128"
+			_, _ = fmt.Fprint(w, `{"status":"DONE"}`)
+		case "DELETE " + routes + "/" + routeName:
+			if current == nil {
+				t.Error("deleted a missing route")
+			}
+			current = nil
+			_, _ = fmt.Fprint(w, `{"status":"DONE"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ctx := t.Context()
+	svc, err := compute.NewService(ctx, option.WithEndpoint(srv.URL+"/"),
+		option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := route.Options{Project: "service", Instance: "vm", Zone: "z",
+		IP: netip.MustParseAddr("fd42:0:0:0:0:0:0:50")}
+	for _, step := range []struct {
+		op      route.Operation
+		target  string
+		primary bool
+	}{
+		{route.Status, "10.1.0.2", false},
+		{route.Preempt, "10.1.0.2", false},
+		{route.Preempt, internal, true},
+		{route.Status, external, false},
+		{route.Preempt, "2001:db8:2::12", false},
+		{route.Status, external, true},
+		{route.Destroy, external, true},
+		{route.Status, external, false},
+	} {
+		cfg.TargetIP = netip.MustParseAddr(step.target)
+		p, err := plan(ctx, svc, cfg, step.op)
+		if err != nil || p.Primary != step.primary {
+			t.Fatalf("%s via %s: primary=%v, error=%v", step.op, step.target,
+				p.Primary, err)
+		}
+		var out strings.Builder
+		if err := p.Apply(ctx, &out, false); err != nil {
+			t.Fatal(err)
+		}
+		if step.op == route.Preempt && step.primary && out.Len() != 0 {
+			t.Fatalf("preempt rewrote a route to the same interface: %s", &out)
+		}
+	}
+}
+
+func TestRefuseConflictingIPv6Destination(t *testing.T) {
+	r := staticRoute{body: &compute.Route{Network: network, DestRange: "fd42::50/128"}}
+	for _, dest := range []string{"fd42::/64", "fd42::51/128", "10.200.0.50/32"} {
+		old := &compute.Route{Network: network, DestRange: dest, NextHopIp: "fd20::1"}
+		if err := r.checkExisting(old); err == nil {
+			t.Errorf("accepted a conflicting destination %s", dest)
+		}
 	}
 }

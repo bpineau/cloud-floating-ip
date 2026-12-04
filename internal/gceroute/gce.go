@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 
@@ -53,10 +54,17 @@ func plan(
 	}
 	var nics []route.NIC
 	for _, n := range inst.NetworkInterfaces {
-		nics = append(nics, route.NIC{
-			Name: n.Name, Subnet: path.Base(n.Subnetwork), IP: n.NetworkIP,
+		nic := route.NIC{
+			Name: n.Name, Subnet: path.Base(n.Subnetwork),
 			Network: n.Network, CanForward: inst.CanIpForward,
-		})
+		}
+		nic.AddRange(n.NetworkIP + "/32")
+		// A VM next hop can use any address in the interface's primary IPv6 /96.
+		nic.AddRange(n.Ipv6Address + "/96")
+		for _, access := range n.Ipv6AccessConfigs {
+			nic.AddRange(access.ExternalIpv6 + "/96")
+		}
+		nics = append(nics, nic)
 	}
 	nic, err := o.Select(nics)
 	if err != nil {
@@ -81,8 +89,8 @@ func plan(
 
 	// In a Shared VPC, the network and the instance can belong to different projects.
 	r := staticRoute{svc: svc, project: parts[1], body: &compute.Route{
-		Name:    "cloud-floating-ip-rule-for-" + strings.ReplaceAll(o.IP, ".", "-"),
-		Network: nic.Network, DestRange: o.IP + "/32", NextHopIp: nic.IP, Priority: 1000,
+		Name: routeName(o.IP), Network: nic.Network, Priority: 1000,
+		DestRange: o.Destination().String(), NextHopIp: nic.NextHop(o.IP).String(),
 	}}
 	old, err := svc.Routes.Get(r.project, r.body.Name).Context(ctx).Do()
 	var apiErr *googleapi.Error
@@ -98,7 +106,8 @@ func plan(
 		if err := r.checkExisting(old); err != nil {
 			return route.Plan{}, err
 		}
-		p.Primary = nic.IP != "" && old.NextHopIp == nic.IP
+		hop, err := netip.ParseAddr(old.NextHopIp)
+		p.Primary = err == nil && hop.BitLen() == o.IP.BitLen() && nic.HasAddress(hop)
 		if old.NextHopInstance != "" {
 			// Routes that identify a VM by name deliver packets to nic0.
 			p.Primary = nic.Name == "nic0" && inst.SelfLink != "" &&
@@ -113,9 +122,17 @@ func plan(
 		p.Add("delete "+label, r.remove)
 	}
 	if op == route.Preempt && !p.Primary {
-		p.Add("create "+label+" via "+nic.IP, r.insert)
+		p.Add("create "+label+" via "+r.body.NextHopIp, r.insert)
 	}
 	return p, nil
+}
+
+func routeName(ip netip.Addr) string {
+	const prefix = "cloud-floating-ip-rule-for-"
+	if ip.Is4() {
+		return prefix + strings.ReplaceAll(ip.String(), ".", "-")
+	}
+	return fmt.Sprintf("%s%x", prefix, ip.As16())
 }
 
 // The API accepts both full URLs and project-relative resource paths.

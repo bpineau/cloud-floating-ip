@@ -27,7 +27,7 @@ func TestConfigPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.IP != "10.1.1.3" || cfg.Quiet || !cfg.DryRun ||
+	if cfg.IP.String() != "10.1.1.3" || cfg.Quiet || !cfg.DryRun ||
 		!slices.Equal(cfg.Tables, []string{"rtb-a", "rtb-b"}) {
 		t.Errorf("unexpected config %+v", cfg)
 	}
@@ -35,7 +35,12 @@ func TestConfigPrecedence(t *testing.T) {
 
 func TestCommandRejectsInvalidInput(t *testing.T) {
 	for _, args := range [][]string{
-		{"--ip", "2001:db8::1", "preempt"},
+		{"--ip", "fe80::1", "preempt"},
+		{"--ip", "::ffff:192.0.2.1", "preempt"},
+		{"--ip", "fd42::1%eth0", "preempt"},
+		{"--ip", "ff02::1", "preempt"},
+		{"--ip", "fd42::1/128", "preempt"},
+		{"--ip", "fd42::1", "--target-ip", "::", "status"},
 		{"preempt", "--ip", "10.0.0.1/24"},
 		{"status", "extra"},
 		{"--config", filepath.Join(t.TempDir(), "absent.yaml"), "destroy"},
@@ -45,6 +50,24 @@ func TestCommandRejectsInvalidInput(t *testing.T) {
 		if err := c.ExecuteContext(t.Context()); err == nil {
 			t.Errorf("accepted %q", args)
 		}
+	}
+}
+
+func TestIPv6Config(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "cfi.yaml")
+	data := "ip: 'fd42:0:0:0:0:0:0:50'\ntarget-ip: {}\n"
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CFI_CONFIG", file)
+	flags := newCommand().PersistentFlags()
+	if _, err := readConfig(flags); err == nil {
+		t.Fatal("an invalid target-ip must not fall back to automatic selection")
+	}
+	t.Setenv("CFI_TARGET_IP", "fd12:0:0:0:0:0:0:8")
+	cfg, err := readConfig(flags)
+	if err != nil || cfg.IP.String() != "fd42::50" || cfg.TargetIP.String() != "fd12::8" {
+		t.Fatalf("unexpected IPv6 settings %+v, error=%v", cfg, err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -18,18 +19,33 @@ const instanceXML = `<reservationSet><item><instancesSet><item><instanceId>i-tar
 <instanceState><name>running</name></instanceState>
 <networkInterfaceSet><item><networkInterfaceId>eni-a</networkInterfaceId><vpcId>vpc-a</vpcId>
 <privateIpAddress>10.1.0.2</privateIpAddress>
+<status>in-use</status><sourceDestCheck>false</sourceDestCheck></item>
+<item><networkInterfaceId>eni-b</networkInterfaceId><vpcId>vpc-a</vpcId>
+<ipv6AddressesSet><item><ipv6Address>fd12::2</ipv6Address></item>
+<item><ipv6Address>fd12::3</ipv6Address></item></ipv6AddressesSet>
+<ipv6PrefixSet><item><ipv6Prefix>fd12:1::/80</ipv6Prefix></item></ipv6PrefixSet>
 <status>in-use</status><sourceDestCheck>false</sourceDestCheck></item></networkInterfaceSet>
 </item></instancesSet></item></reservationSet>`
 
 func TestPlanUsesEverySelectedTableAndTheExactENI(t *testing.T) {
+	for _, ip := range []string{"10.200.0.50", "fd42::50"} {
+		t.Run(ip, func(t *testing.T) { testTableOperations(t, netip.MustParseAddr(ip)) })
+	}
+}
+
+func testTableOperations(t *testing.T, ip netip.Addr) {
+	t.Helper()
 	for _, op := range []route.Operation{route.Status, route.Preempt, route.Destroy} {
 		t.Run(string(op), func(t *testing.T) {
-			f := &fixture{t: t}
+			f := &fixture{t: t, ipv6: ip.Is6()}
 			client := ec2.New(ec2.Options{
 				Region: "us-east-1", Credentials: aws.AnonymousCredentials{},
 				HTTPClient: f,
 			})
-			cfg := route.Options{IP: "10.200.0.50", Instance: "i-target"}
+			cfg := route.Options{IP: ip, Instance: "i-target"}
+			if ip.Is6() {
+				cfg.TargetIP = netip.MustParseAddr("fd12::3")
+			}
 			p, err := plan(t.Context(), client, cfg, op)
 			if err != nil || p.Primary {
 				t.Fatalf("primary=%v, error=%v", p.Primary, err)
@@ -49,27 +65,34 @@ func TestPlanUsesEverySelectedTableAndTheExactENI(t *testing.T) {
 }
 
 func tablesXML(token string) string {
-	table := func(id, eni string) string {
-		var routes string
-		if eni != "" {
-			routes = fmt.Sprintf(`<routeSet><item>
-<destinationCidrBlock>10.200.0.50/32</destinationCidrBlock>
-<instanceId>i-target</instanceId><networkInterfaceId>%s</networkInterfaceId>
-<origin>CreateRoute</origin><state>active</state></item></routeSet>`, eni)
+	entry := func(field, cidr, eni string) string {
+		if eni == "" {
+			return ""
 		}
-		return "<item><routeTableId>" + id + "</routeTableId>" + routes + "</item>"
+		return fmt.Sprintf(`<item><%[1]s>%[2]s</%[1]s>
+<networkInterfaceId>%[3]s</networkInterfaceId><origin>CreateRoute</origin>
+<state>active</state></item>`, field, cidr, eni)
+	}
+	table := func(id, eni4, eni6 string) string {
+		return "<item><routeTableId>" + id + "</routeTableId><routeSet>" +
+			entry("destinationCidrBlock", "10.200.0.50/32", eni4) +
+			entry("destinationIpv6CidrBlock", "fd42::/64", "eni-other") +
+			entry("destinationIpv6CidrBlock", "fd42:0:0:0:0:0:0:50/128", eni6) +
+			"</routeSet></item>"
 	}
 	if token == "" {
 		return "<nextToken>more</nextToken><routeTableSet>" +
-			table("rtb-a", "eni-old") + "</routeTableSet>"
+			table("rtb-a", "eni-old", "eni-old") + "</routeTableSet>"
 	}
-	return "<routeTableSet>" + table("rtb-b", "") + table("rtb-c", "eni-a") + "</routeTableSet>"
+	return "<routeTableSet>" + table("rtb-b", "", "") +
+		table("rtb-c", "eni-a", "eni-b") + "</routeTableSet>"
 }
 
 type fixture struct {
 	t       *testing.T
 	writes  []string
 	stopped bool
+	ipv6    bool
 }
 
 func (f *fixture) Do(r *http.Request) (*http.Response, error) {
@@ -91,11 +114,16 @@ func (f *fixture) Do(r *http.Request) (*http.Response, error) {
 		body = tablesXML(r.Form.Get("NextToken"))
 	default:
 		f.writes = append(f.writes, action+" "+r.Form.Get("RouteTableId"))
-		if r.Form.Get("DestinationCidrBlock") != "10.200.0.50/32" {
+		field, other := "DestinationCidrBlock", "DestinationIpv6CidrBlock"
+		cidr, eni := "10.200.0.50/32", "eni-a"
+		if f.ipv6 {
+			field, other = other, field
+			cidr, eni = "fd42::50/128", "eni-b"
+		}
+		if r.Form.Get(field) != cidr || r.Form.Has(other) {
 			f.t.Errorf("wrong destination %v", r.Form)
 		}
-		if action != "DeleteRoute" &&
-			r.Form.Get("NetworkInterfaceId") != "eni-a" {
+		if action != "DeleteRoute" && r.Form.Get("NetworkInterfaceId") != eni {
 			f.t.Error("wrong target ENI")
 		}
 		body = "<return>true</return>"
@@ -110,7 +138,8 @@ func TestExplicitTableScope(t *testing.T) {
 	client := ec2.New(ec2.Options{
 		Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, HTTPClient: f,
 	})
-	cfg := route.Options{IP: "10.200.0.50", Instance: "i-target", Tables: []string{"rtb-c"}}
+	cfg := route.Options{IP: netip.MustParseAddr("10.200.0.50"),
+		Instance: "i-target", Tables: []string{"rtb-c"}}
 	p, err := plan(t.Context(), client, cfg, route.Preempt)
 	if err != nil || !p.Primary {
 		t.Fatalf("primary=%v, error=%v", p.Primary, err)
@@ -129,9 +158,30 @@ func TestStoppedInstanceCannotPreempt(t *testing.T) {
 	client := ec2.New(ec2.Options{
 		Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, HTTPClient: f,
 	})
-	cfg := route.Options{IP: "10.200.0.50", Instance: "i-target"}
+	cfg := route.Options{IP: netip.MustParseAddr("10.200.0.50"), Instance: "i-target"}
 	_, err := plan(t.Context(), client, cfg, route.Preempt)
 	if err == nil || !strings.Contains(err.Error(), "stopped") {
 		t.Fatalf("expected preempt to reject a stopped instance, got %v", err)
+	}
+}
+
+func TestIPv6RouteViaDelegatedPrefix(t *testing.T) {
+	f := &fixture{t: t, ipv6: true}
+	client := ec2.New(ec2.Options{
+		Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, HTTPClient: f,
+	})
+	cfg := route.Options{IP: netip.MustParseAddr("fd42::50"), Instance: "i-target",
+		TargetIP: netip.MustParseAddr("fd12:1::beef"), Tables: []string{"rtb-c"}}
+	p, err := plan(t.Context(), client, cfg, route.Status)
+	if err != nil || !p.Primary {
+		t.Fatalf("primary=%v, error=%v", p.Primary, err)
+	}
+}
+
+func TestAWSReservedIPv6Range(t *testing.T) {
+	cfg := route.Options{IP: netip.MustParseAddr("fd00:ec2::254")}
+	if _, err := Plan(t.Context(), cfg, route.Preempt); err == nil ||
+		!strings.Contains(err.Error(), "fd00:ec2::/32") {
+		t.Fatalf("expected a reserved range error, got %v", err)
 	}
 }

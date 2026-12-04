@@ -26,7 +26,7 @@ func Execute(ctx context.Context) error {
 func newCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "cloud-floating-ip",
-		Short:         "Route a floating IPv4 address to a cloud instance",
+		Short:         "Route a floating IPv4 or IPv6 address to a cloud instance",
 		Args:          cobra.NoArgs,
 		RunE:          run,
 		Version:       version,
@@ -48,12 +48,12 @@ func newCommand() *cobra.Command {
 	}
 	f := root.PersistentFlags()
 	f.StringP("config", "c", "", "configuration file (defaults to /etc/cloud-floating-ip.yaml)")
-	f.StringP("ip", "i", "", "floating IPv4 address")
+	f.StringP("ip", "i", "", "floating IPv4 or IPv6 address")
 	f.StringP("hoster", "o", "", "cloud provider (aws or gce)")
 	f.StringP("instance", "t", "", "EC2 instance ID or GCE instance name")
 	f.StringP("interface", "f", "", "AWS network interface ID or GCE interface name")
 	f.StringP("subnet", "s", "", "AWS subnet ID or GCE subnet name")
-	f.StringP("target-ip", "g", "", "primary private IPv4 address of the target interface")
+	f.StringP("target-ip", "g", "", "primary IPv4 or assigned IPv6 address of the interface")
 	f.StringP("region", "r", "", "AWS region")
 	f.StringSliceP("table", "b", nil, "AWS route table ID (repeat to select multiple tables)")
 	f.BoolP("ignore-main-table", "m", false, "skip the main AWS route table")

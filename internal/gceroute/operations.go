@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/google/uuid"
@@ -20,14 +21,16 @@ type staticRoute struct {
 
 func (r staticRoute) checkExisting(old *compute.Route) error {
 	// Older routes may store the destination address without a /32 suffix.
-	cidr := old.DestRange
-	if !strings.Contains(cidr, "/") {
-		cidr += "/32"
+	cidr, err := netip.ParsePrefix(old.DestRange)
+	if err != nil {
+		if ip, err := netip.ParseAddr(old.DestRange); err == nil && ip.Is4() {
+			cidr = netip.PrefixFrom(ip, 32)
+		}
 	}
 	switch {
 	case resourcePath(old.Network) != resourcePath(r.body.Network):
 		return fmt.Errorf("route %s belongs to network %s", r.body.Name, old.Network)
-	case cidr != r.body.DestRange:
+	case cidr.String() != r.body.DestRange:
 		return fmt.Errorf("route %s has destination %s, expected %s",
 			r.body.Name, old.DestRange, r.body.DestRange)
 	case old.RouteType != "" && old.RouteType != "STATIC", len(old.Tags) != 0,

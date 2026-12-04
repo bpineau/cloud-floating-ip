@@ -1,4 +1,4 @@
-// Package route describes changes to a floating IPv4 route.
+// Package route describes changes to a floating IP host route.
 package route
 
 import (
@@ -11,60 +11,91 @@ import (
 
 // Options identifies the target instance, interface, and route tables for a command.
 type Options struct {
-	IP         string
+	IP         netip.Addr
 	Provider   string `mapstructure:"hoster"`
 	Instance   string
 	Interface  string
 	Subnet     string
-	TargetIP   string   `mapstructure:"target-ip"`
-	Tables     []string `mapstructure:"table"`
-	IgnoreMain bool     `mapstructure:"ignore-main-table"`
+	TargetIP   netip.Addr `mapstructure:"target-ip"`
+	Tables     []string   `mapstructure:"table"`
+	IgnoreMain bool       `mapstructure:"ignore-main-table"`
 	Region     string
 	Project    string
 	Zone       string
 }
 
 func (o Options) Validate() error {
-	ip, err := netip.ParseAddr(o.IP)
-	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
-		return errors.New("--ip requires a unicast IPv4 address")
+	if !routable(o.IP) {
+		return errors.New("--ip requires a unicast IPv4 or IPv6 address")
 	}
-	if o.TargetIP != "" {
-		if addr, err := netip.ParseAddr(o.TargetIP); err != nil || !addr.Is4() {
-			return errors.New("--target-ip requires an IPv4 address")
-		}
+	if o.TargetIP.IsValid() && !routable(o.TargetIP) {
+		return errors.New("--target-ip requires a unicast IPv4 or IPv6 address")
 	}
 	if o.Provider != "" && o.Provider != "aws" && o.Provider != "gce" {
 		return fmt.Errorf("unknown provider %q (choose aws or gce)", o.Provider)
 	}
-	if o.Interface != "" && o.Subnet != "" || o.TargetIP != "" &&
+	if o.Interface != "" && o.Subnet != "" || o.TargetIP.IsValid() &&
 		(o.Interface != "" || o.Subnet != "") {
 		return errors.New("specify only one of --interface, --subnet, or --target-ip")
 	}
 	return nil
 }
 
-// NIC identifies a candidate interface and its primary internal IPv4 address.
+func routable(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && !ip.Is4In6() && ip.Zone() == ""
+}
+
+func (o Options) Destination() netip.Prefix {
+	return netip.PrefixFrom(o.IP, o.IP.BitLen())
+}
+
+// NIC describes the addresses a provider can route to on one interface.
 type NIC struct {
-	Name, Subnet, IP, Network string
-	CanForward                bool
+	Name, Subnet, Network string
+	CanForward            bool
+	addresses             []netip.Prefix
+}
+
+func (n *NIC) AddRange(cidr string) {
+	if p, err := netip.ParsePrefix(cidr); err == nil && routable(p.Addr()) {
+		n.addresses = append(n.addresses, p)
+	}
+}
+
+func (n NIC) HasAddress(ip netip.Addr) bool {
+	for _, p := range n.addresses {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n NIC) NextHop(destination netip.Addr) netip.Addr {
+	for _, p := range n.addresses {
+		if p.Addr().BitLen() == destination.BitLen() {
+			return p.Addr()
+		}
+	}
+	return netip.Addr{}
 }
 
 func (o Options) Select(nics []NIC) (NIC, error) {
 	var matches []NIC
 	for _, nic := range nics {
-		if addr, err := netip.ParseAddr(nic.IP); err != nil || !addr.Is4() {
+		if !nic.NextHop(o.IP).IsValid() {
 			continue
 		}
 		if (o.Interface == "" || o.Interface == nic.Name) &&
-			(o.TargetIP == "" || o.TargetIP == nic.IP) &&
+			(!o.TargetIP.IsValid() || nic.HasAddress(o.TargetIP)) &&
 			(o.Subnet == "" || o.Subnet == nic.Subnet) {
 			matches = append(matches, nic)
 		}
 	}
 	if len(matches) != 1 {
-		return NIC{}, fmt.Errorf("expected one IPv4 interface on %q, found %d. "+
-			"Check --interface, --subnet, or --target-ip", o.Instance, len(matches))
+		return NIC{}, fmt.Errorf("expected one interface on %q for %s, found %d. "+
+			"Check --interface, --subnet, or --target-ip", o.Instance, o.IP,
+			len(matches))
 	}
 	return matches[0], nil
 }

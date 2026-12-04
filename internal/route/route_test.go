@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 )
 
 func TestSelectInterface(t *testing.T) {
-	nics := []NIC{{Name: "nic0", IP: "10.0.0.1"}, {Name: "nic1", IP: "10.0.1.1"}}
+	nics := []NIC{{Name: "nic0"}, {Name: "nic1"}}
+	nics[0].AddRange("10.0.0.1/32")
+	nics[1].AddRange("10.0.1.1/32")
+	ip := netip.MustParseAddr("10.200.0.50")
 	for _, cfg := range []Options{{}, {Interface: "nic2"}, {Subnet: "absent"}} {
+		cfg.IP = ip
 		if _, err := cfg.Select(nics); err == nil {
 			t.Errorf("expected interface selection to fail for %+v", cfg)
 		}
 	}
-	got, err := (Options{TargetIP: "10.0.1.1"}).Select(nics)
+	got, err := (Options{IP: ip, TargetIP: netip.MustParseAddr("10.0.1.1")}).Select(nics)
 	if err != nil || got.Name != "nic1" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -68,15 +73,20 @@ func (w *shortWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func TestSelectOnlyIPv4CapableNIC(t *testing.T) {
-	nics := []NIC{
-		{Name: "ipv4", IP: "10.1.0.2"}, {Name: "efa"}, {Name: "v6", IP: "2001:db8::1"},
-	}
-	nic, err := (Options{}).Select(nics)
-	if err != nil || nic.Name != "ipv4" {
-		t.Fatalf("got %+v, %v", nic, err)
-	}
-	if _, err := (Options{Interface: "efa"}).Select(nics); err == nil {
-		t.Fatal("selected an interface without an IPv4 address")
+func TestSelectByAddressFamily(t *testing.T) {
+	nics := []NIC{{Name: "ipv4"}, {Name: "efa"}, {Name: "ipv6"}}
+	nics[0].AddRange("10.1.0.2/32")
+	nics[2].AddRange("2001:db8::/96")
+	for _, tc := range []struct{ ip, want string }{
+		{"10.200.0.50", "ipv4"}, {"fd42::50", "ipv6"},
+	} {
+		cfg := Options{IP: netip.MustParseAddr(tc.ip)}
+		if nic, err := cfg.Select(nics); err != nil || nic.Name != tc.want {
+			t.Fatalf("got %+v, %v", nic, err)
+		}
+		cfg.Interface = "efa"
+		if _, err := cfg.Select(nics); err == nil {
+			t.Fatalf("selected an addressless interface for %s", tc.ip)
+		}
 	}
 }
